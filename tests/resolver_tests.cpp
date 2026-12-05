@@ -2,10 +2,10 @@
 #define _GNU_SOURCE
 #endif
 
-#include "config_manager.h"
-#include "extractor.h"
-#include "prepared_track_resolver.h"
-#include "process_runner.h"
+#include "core/config_manager.h"
+#include "resolver/extractor.h"
+#include "resolver/prepared_track_resolver.h"
+#include "core/process_runner.h"
 
 #include <algorithm>
 #include <array>

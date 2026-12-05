@@ -25,19 +25,20 @@ function(music_bot_apply_warnings target)
 endfunction()
 
 add_executable(music_bot
-  main.cpp
-  command_parser.cpp
-  config_manager.cpp
-  audio_streamer.cpp
-  audio_decoder.cpp
-  extractor.cpp
-  prepared_candidate_runner.cpp
-  prepared_track_resolver.cpp
-  play_request_worker.cpp
-  process_runner.cpp
-  track_resolution_coordinator.cpp
-  voice_session_manager.cpp
+  src/main.cpp
+  src/bot/command_parser.cpp
+  src/core/config_manager.cpp
+  src/audio/audio_streamer.cpp
+  src/audio/audio_decoder.cpp
+  src/resolver/extractor.cpp
+  src/resolver/prepared_candidate_runner.cpp
+  src/resolver/prepared_track_resolver.cpp
+  src/bot/play_request_worker.cpp
+  src/core/process_runner.cpp
+  src/resolver/track_resolution_coordinator.cpp
+  src/voice/voice_session_manager.cpp
 )
+target_include_directories(music_bot PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
 music_bot_apply_warnings(music_bot)
 target_compile_options(music_bot PRIVATE $<$<CONFIG:Release>:-O3>)
@@ -133,12 +134,12 @@ target_link_libraries(music_bot PRIVATE
 # Manual network smoke
 add_executable(resolver_ffmpeg_smoke EXCLUDE_FROM_ALL
   tools/resolver_ffmpeg_smoke.cpp
-  audio_decoder.cpp
-  extractor.cpp
-  process_runner.cpp
-  config_manager.cpp
+  src/audio/audio_decoder.cpp
+  src/resolver/extractor.cpp
+  src/core/process_runner.cpp
+  src/core/config_manager.cpp
 )
-target_include_directories(resolver_ffmpeg_smoke PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_include_directories(resolver_ffmpeg_smoke PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(resolver_ffmpeg_smoke PRIVATE
   rapidjson
   ffmpeg::ffmpeg
@@ -156,10 +157,10 @@ include(CTest)
 if(BUILD_TESTING)
   add_executable(music_bot_tests
     tests/core_tests.cpp
-    command_parser.cpp
-    play_request_worker.cpp
+    src/bot/command_parser.cpp
+    src/bot/play_request_worker.cpp
   )
-  target_include_directories(music_bot_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_include_directories(music_bot_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(music_bot_tests PRIVATE ${MUSIC_BOT_DPP_TARGET})
   target_compile_definitions(music_bot_tests PRIVATE DPP_NO_CORO)
   music_bot_apply_warnings(music_bot_tests)
@@ -170,18 +171,18 @@ if(BUILD_TESTING)
 
   add_executable(config_manager_tests
     tests/config_manager_tests.cpp
-    config_manager.cpp
+    src/core/config_manager.cpp
   )
-  target_include_directories(config_manager_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_include_directories(config_manager_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(config_manager_tests PRIVATE rapidjson)
   music_bot_apply_warnings(config_manager_tests)
   add_test(NAME config_manager COMMAND config_manager_tests)
 
   add_executable(audio_decoder_tests
     tests/audio_decoder_tests.cpp
-    audio_decoder.cpp
+    src/audio/audio_decoder.cpp
   )
-  target_include_directories(audio_decoder_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_include_directories(audio_decoder_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(audio_decoder_tests PRIVATE
     ffmpeg::ffmpeg
     Threads::Threads
@@ -191,10 +192,10 @@ if(BUILD_TESTING)
 
   add_executable(audio_streamer_tests
     tests/audio_streamer_tests.cpp
-    audio_streamer.cpp
-    audio_decoder.cpp
+    src/audio/audio_streamer.cpp
+    src/audio/audio_decoder.cpp
   )
-  target_include_directories(audio_streamer_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_include_directories(audio_streamer_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(audio_streamer_tests PRIVATE
     ffmpeg::ffmpeg
     Opus::opus
@@ -205,20 +206,20 @@ if(BUILD_TESTING)
 
   add_executable(track_resolution_coordinator_tests
     tests/track_resolution_coordinator_tests.cpp
-    track_resolution_coordinator.cpp
+    src/resolver/track_resolution_coordinator.cpp
   )
-  target_include_directories(track_resolution_coordinator_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_include_directories(track_resolution_coordinator_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(track_resolution_coordinator_tests PRIVATE Threads::Threads)
   music_bot_apply_warnings(track_resolution_coordinator_tests)
   add_test(NAME music_bot_track_resolution_coordinator COMMAND track_resolution_coordinator_tests)
 
   add_executable(latency_pipeline_tests
     tests/latency_pipeline_tests.cpp
-    audio_streamer.cpp
-    audio_decoder.cpp
-    track_resolution_coordinator.cpp
+    src/audio/audio_streamer.cpp
+    src/audio/audio_decoder.cpp
+    src/resolver/track_resolution_coordinator.cpp
   )
-  target_include_directories(latency_pipeline_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_include_directories(latency_pipeline_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(latency_pipeline_tests PRIVATE
     ${MUSIC_BOT_DPP_TARGET}
     ffmpeg::ffmpeg
@@ -234,20 +235,20 @@ if(BUILD_TESTING)
 
   add_executable(prepared_candidate_runner_tests
     tests/prepared_candidate_runner_tests.cpp
-    prepared_candidate_runner.cpp
+    src/resolver/prepared_candidate_runner.cpp
   )
-  target_include_directories(prepared_candidate_runner_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_include_directories(prepared_candidate_runner_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   music_bot_apply_warnings(prepared_candidate_runner_tests)
   add_test(NAME music_bot_prepared_candidate_runner COMMAND prepared_candidate_runner_tests)
 
   add_executable(resolver_tests
     tests/resolver_tests.cpp
-    extractor.cpp
-    prepared_track_resolver.cpp
-    process_runner.cpp
-    config_manager.cpp
+    src/resolver/extractor.cpp
+    src/resolver/prepared_track_resolver.cpp
+    src/core/process_runner.cpp
+    src/core/config_manager.cpp
   )
-  target_include_directories(resolver_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_include_directories(resolver_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(resolver_tests PRIVATE
     rapidjson
     Threads::Threads

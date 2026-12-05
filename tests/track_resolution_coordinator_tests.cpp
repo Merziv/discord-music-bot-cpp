@@ -1,4 +1,4 @@
-#include "track_resolution_coordinator.h"
+#include "resolver/track_resolution_coordinator.h"
 
 #include <algorithm>
 #include <atomic>

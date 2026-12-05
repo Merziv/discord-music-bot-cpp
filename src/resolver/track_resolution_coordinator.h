@@ -1,6 +1,6 @@
 #pragma once
 
-#include "extractor.h"
+#include "resolver/extractor.h"
 
 #include <chrono>
 #include <cstdint>

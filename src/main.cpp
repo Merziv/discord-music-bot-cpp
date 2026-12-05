@@ -1,12 +1,12 @@
-#include "audio_logging.h"
-#include "command_parser.h"
-#include "config_manager.h"
-#include "extractor.h"
-#include "play_request_worker.h"
-#include "prepared_track_resolver.h"
-#include "queue_manager.h"
-#include "track_resolution_coordinator.h"
-#include "voice_session_manager.h"
+#include "core/audio_logging.h"
+#include "bot/command_parser.h"
+#include "core/config_manager.h"
+#include "resolver/extractor.h"
+#include "bot/play_request_worker.h"
+#include "resolver/prepared_track_resolver.h"
+#include "voice/queue_manager.h"
+#include "resolver/track_resolution_coordinator.h"
+#include "voice/voice_session_manager.h"
 
 #include <algorithm>
 #include <atomic>

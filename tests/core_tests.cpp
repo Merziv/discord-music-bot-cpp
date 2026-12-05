@@ -1,7 +1,7 @@
-#include "audio_gain.h"
-#include "command_parser.h"
-#include "play_request_worker.h"
-#include "queue_manager.h"
+#include "audio/audio_gain.h"
+#include "bot/command_parser.h"
+#include "bot/play_request_worker.h"
+#include "voice/queue_manager.h"
 
 #include <array>
 #include <atomic>

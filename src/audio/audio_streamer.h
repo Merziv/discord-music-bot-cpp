@@ -1,8 +1,8 @@
 #pragma once
 
-#include "audio_logging.h"
-#include "audio_pacer.h"
-#include "media_stream_input.h"
+#include "core/audio_logging.h"
+#include "audio/audio_pacer.h"
+#include "audio/media_stream_input.h"
 
 #include <array>
 #include <atomic>

@@ -1,6 +1,6 @@
-#include "prepared_candidate_runner.h"
+#include "resolver/prepared_candidate_runner.h"
 
-#include "cancel_predicate.h"
+#include "core/cancel_predicate.h"
 
 #include <algorithm>
 #include <utility>

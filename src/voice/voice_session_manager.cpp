@@ -1,10 +1,10 @@
-#include "voice_session_manager.h"
+#include "voice/voice_session_manager.h"
 
-#include "audio_logging.h"
-#include "audio_streamer.h"
-#include "config_manager.h"
-#include "extractor.h"
-#include "prepared_track_resolver.h"
+#include "core/audio_logging.h"
+#include "audio/audio_streamer.h"
+#include "core/config_manager.h"
+#include "resolver/extractor.h"
+#include "resolver/prepared_track_resolver.h"
 
 #include <dpp/cluster.h>
 #include <dpp/discordclient.h>

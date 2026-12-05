@@ -1,4 +1,4 @@
-#include "prepared_candidate_runner.h"
+#include "resolver/prepared_candidate_runner.h"
 
 #include <cstdlib>
 #include <iostream>

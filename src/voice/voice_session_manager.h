@@ -1,9 +1,9 @@
 #pragma once
 
-#include "prepared_candidate_runner.h"
-#include "queue_manager.h"
-#include "track_resolution_coordinator.h"
-#include "voice_session_policy.h"
+#include "resolver/prepared_candidate_runner.h"
+#include "voice/queue_manager.h"
+#include "resolver/track_resolution_coordinator.h"
+#include "voice/voice_session_policy.h"
 
 #include <atomic>
 #include <chrono>

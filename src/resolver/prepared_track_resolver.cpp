@@ -1,9 +1,9 @@
-#include "prepared_track_resolver.h"
+#include "resolver/prepared_track_resolver.h"
 
-#include "audio_logging.h"
-#include "cancel_predicate.h"
-#include "config_manager.h"
-#include "extractor.h"
+#include "core/audio_logging.h"
+#include "core/cancel_predicate.h"
+#include "core/config_manager.h"
+#include "resolver/extractor.h"
 
 #include <algorithm>
 #include <charconv>

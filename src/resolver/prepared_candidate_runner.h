@@ -1,6 +1,6 @@
 #pragma once
 
-#include "track_resolution_coordinator.h"
+#include "resolver/track_resolution_coordinator.h"
 
 #include <expected>
 #include <functional>

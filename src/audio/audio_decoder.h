@@ -1,6 +1,6 @@
 #pragma once
 
-#include "media_stream_input.h"
+#include "audio/media_stream_input.h"
 
 #include <cstdint>
 #include <expected>

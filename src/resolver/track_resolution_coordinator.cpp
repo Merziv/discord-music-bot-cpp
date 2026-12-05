@@ -1,6 +1,6 @@
-#include "track_resolution_coordinator.h"
+#include "resolver/track_resolution_coordinator.h"
 
-#include "cancel_predicate.h"
+#include "core/cancel_predicate.h"
 
 #include <atomic>
 #include <condition_variable>

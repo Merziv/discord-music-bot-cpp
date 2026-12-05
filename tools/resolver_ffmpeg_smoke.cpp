@@ -1,7 +1,7 @@
-#include "audio_decoder.h"
-#include "audio_logging.h"
-#include "config_manager.h"
-#include "extractor.h"
+#include "audio/audio_decoder.h"
+#include "core/audio_logging.h"
+#include "core/config_manager.h"
+#include "resolver/extractor.h"
 
 #include <algorithm>
 #include <cstddef>

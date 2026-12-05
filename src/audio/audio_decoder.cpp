@@ -1,6 +1,6 @@
-#include "audio_decoder.h"
+#include "audio/audio_decoder.h"
 
-#include "audio_logging.h"
+#include "core/audio_logging.h"
 
 extern "C" {
 #include <libavcodec/avcodec.h>

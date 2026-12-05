@@ -1,9 +1,9 @@
-#include "extractor.h"
+#include "resolver/extractor.h"
 
-#include "audio_logging.h"
-#include "cancel_predicate.h"
-#include "config_manager.h"
-#include "process_runner.h"
+#include "core/audio_logging.h"
+#include "core/cancel_predicate.h"
+#include "core/config_manager.h"
+#include "core/process_runner.h"
 
 #include <algorithm>
 #include <array>

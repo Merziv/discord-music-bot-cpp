@@ -1,7 +1,7 @@
-#include "audio_streamer.h"
+#include "audio/audio_streamer.h"
 
-#include "audio_decoder.h"
-#include "audio_gain.h"
+#include "audio/audio_decoder.h"
+#include "audio/audio_gain.h"
 
 #include <algorithm>
 #include <chrono>

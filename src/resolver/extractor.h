@@ -1,7 +1,7 @@
 #pragma once
 
-#include "cancel_predicate.h"
-#include "media_stream_input.h"
+#include "core/cancel_predicate.h"
+#include "audio/media_stream_input.h"
 
 #include <cstddef>
 #include <cstdint>

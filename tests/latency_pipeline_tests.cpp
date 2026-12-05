@@ -1,7 +1,7 @@
-#include "audio_streamer.h"
-#include "queue_manager.h"
-#include "track_resolution_coordinator.h"
-#include "voice_session_policy.h"
+#include "audio/audio_streamer.h"
+#include "voice/queue_manager.h"
+#include "resolver/track_resolution_coordinator.h"
+#include "voice/voice_session_policy.h"
 
 #include <algorithm>
 #include <atomic>
