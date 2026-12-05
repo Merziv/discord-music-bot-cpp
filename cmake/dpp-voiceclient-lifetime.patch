@@ -1,0 +1,310 @@
+diff --git a/include/dpp/discordclient.h b/include/dpp/discordclient.h
+--- a/include/dpp/discordclient.h
++++ b/include/dpp/discordclient.h
+@@ -189,0 +190,5 @@
++	 * @brief Protects publication of voiceclient across full reconnects.
++	 */
++	mutable std::shared_mutex voiceclient_mutex;
++
++	/**
+@@ -192 +197,11 @@
+-	std::unique_ptr<class discord_voice_client> voiceclient;
++	std::shared_ptr<class discord_voice_client> voiceclient;
++
++	/**
++	 * @brief Acquire shared ownership of the current voice websocket client.
++	 *
++	 * The returned handle remains valid if a full reconnect retires the
++	 * connection concurrently.
++	 *
++	 * @return Current voice client, or an empty shared pointer.
++	 */
++	[[nodiscard]] std::shared_ptr<class discord_voice_client> get_voiceclient() const;
+diff --git a/include/dpp/discordvoiceclient.h b/include/dpp/discordvoiceclient.h
+--- a/include/dpp/discordvoiceclient.h
++++ b/include/dpp/discordvoiceclient.h
+@@ -25,0 +26 @@
++#include <atomic>
+@@ -241 +242,2 @@
+-class DPP_EXPORT discord_voice_client : public websocket_client
++class DPP_EXPORT discord_voice_client : public websocket_client,
++	public std::enable_shared_from_this<discord_voice_client>
+@@ -725,0 +728,5 @@
++	 * @brief Serializes delayed reconnect work with explicit retirement.
++	 */
++	std::mutex reconnect_mutex;
++
++	/**
+@@ -728 +735 @@
+-	bool terminating{};
++	std::atomic<bool> terminating{};
+diff --git a/include/dpp/sslconnection.h b/include/dpp/sslconnection.h
+--- a/include/dpp/sslconnection.h
++++ b/include/dpp/sslconnection.h
+@@ -26,0 +27 @@
++#include <memory>
+@@ -344,0 +346,2 @@
++	 * @param pin_lifetime Optional callback that retains an asynchronous owner's
++	 * lifetime. When supplied, an empty result suppresses the pending callback.
+@@ -347 +351,3 @@
+-	void read_loop();
++	using lifetime_pin_t = std::function<std::shared_ptr<void>()>;
++
++	void read_loop(lifetime_pin_t pin_lifetime = {});
+diff --git a/src/dpp/discordclient.cpp b/src/dpp/discordclient.cpp
+--- a/src/dpp/discordclient.cpp
++++ b/src/dpp/discordclient.cpp
+@@ -594,0 +595,5 @@
++std::shared_ptr<discord_voice_client> voiceconn::get_voiceclient() const {
++	std::shared_lock lock(voiceclient_mutex);
++	return voiceclient;
++}
++
+@@ -596 +601 @@
+-	return voiceclient != nullptr;
++	return static_cast<bool>(get_voiceclient());
+@@ -600,4 +605,10 @@
+-	if (this->is_active()) {
+-		this->voiceclient->terminating = true;
+-		this->voiceclient->pause_audio(true);
+-		this->voiceclient->stop_audio();
++	std::shared_ptr<discord_voice_client> retired;
++	{
++		std::unique_lock lock(voiceclient_mutex);
++		retired = std::move(voiceclient);
++	}
++	if (retired) {
++		std::lock_guard reconnect_lock(retired->reconnect_mutex);
++		retired->terminating = true;
++		retired->pause_audio(true);
++		retired->stop_audio();
+@@ -606 +617 @@
+-			this->voiceclient->close();
++			retired->close();
+@@ -608 +618,0 @@
+-		this->voiceclient.reset();
+@@ -633,4 +643,10 @@
+-	if (this->is_ready() && !this->is_active()) {
+-		try {
+-			this->creator->log(ll_debug, "Connecting voice for guild " + std::to_string(this->guild_id) + " channel " + std::to_string(this->channel_id));
+-			full_reconnection_callback_t reconnection_callback = [weak_this=weak_from_this()] (bool session_invalid) {
++	if (!this->is_ready()) {
++		return *this;
++	}
++	std::unique_lock lock(voiceclient_mutex);
++	if (voiceclient) {
++		return *this;
++	}
++	try {
++		this->creator->log(ll_debug, "Connecting voice for guild " + std::to_string(this->guild_id) + " channel " + std::to_string(this->channel_id));
++		full_reconnection_callback_t reconnection_callback = [weak_this=weak_from_this()] (bool session_invalid) {
+@@ -641,7 +657,13 @@
+-		this->voiceclient = std::make_unique<discord_voice_client>(creator->creator, std::move(reconnection_callback), this->channel_id, this->guild_id, this->token, this->session_id, this->websocket_hostname, this->dave);
+-			/* Note: Spawns thread! */
+-			this->voiceclient->run();
+-		}
+-		catch (std::exception &e) {
+-			this->creator->log(ll_debug, "Can't connect to voice websocket (guild_id: " + std::to_string(this->guild_id) + ", channel_id: " + std::to_string(this->channel_id) + "): " + std::string(e.what()));
+-		}
++		auto candidate = std::make_shared<discord_voice_client>(creator->creator, std::move(reconnection_callback), this->channel_id, this->guild_id, this->token, this->session_id, this->websocket_hostname, this->dave);
++		voiceclient = candidate;
++		/* Note: Spawns thread! */
++		try {
++			candidate->run();
++		}
++		catch (...) {
++			voiceclient.reset();
++			throw;
++		}
++	}
++	catch (std::exception &e) {
++		this->creator->log(ll_debug, "Can't connect to voice websocket (guild_id: " + std::to_string(this->guild_id) + ", channel_id: " + std::to_string(this->channel_id) + "): " + std::string(e.what()));
+diff --git a/src/dpp/sslconnection.cpp b/src/dpp/sslconnection.cpp
+--- a/src/dpp/sslconnection.cpp
++++ b/src/dpp/sslconnection.cpp
+@@ -619,2 +619,2 @@
+-void ssl_connection::read_loop() {
+-	auto setup_events = [this]() {
++void ssl_connection::read_loop(lifetime_pin_t pin_lifetime) {
++	auto setup_events = [this, pin_lifetime]() {
+@@ -624 +624,5 @@
+-			[this](socket fd, const struct socket_events &e) {
++			[this, pin_lifetime](socket fd, const struct socket_events &e) {
++				auto lifetime = pin_lifetime ? pin_lifetime() : std::shared_ptr<void>{};
++				if (pin_lifetime && !lifetime) {
++					return;
++				}
+@@ -632 +636,5 @@
+-			[this](socket fd, const struct socket_events &e) {
++			[this, pin_lifetime](socket fd, const struct socket_events &e) {
++				auto lifetime = pin_lifetime ? pin_lifetime() : std::shared_ptr<void>{};
++				if (pin_lifetime && !lifetime) {
++					return;
++				}
+@@ -640 +648,5 @@
+-			[this](socket fd, const struct socket_events &e, int error_code) {
++			[this, pin_lifetime](socket fd, const struct socket_events &e, int error_code) {
++				auto lifetime = pin_lifetime ? pin_lifetime() : std::shared_ptr<void>{};
++				if (pin_lifetime && !lifetime) {
++					return;
++				}
+@@ -649 +661,5 @@
+-		timer_handle = owner->start_timer([this, setup_events](auto handle) {
++		timer_handle = owner->start_timer([this, pin_lifetime, setup_events](auto handle) {
++			auto lifetime = pin_lifetime ? pin_lifetime() : std::shared_ptr<void>{};
++			if (pin_lifetime && !lifetime) {
++				return;
++			}
+diff --git a/src/dpp/events/voice_state_update.cpp b/src/dpp/events/voice_state_update.cpp
+--- a/src/dpp/events/voice_state_update.cpp
++++ b/src/dpp/events/voice_state_update.cpp
+@@ -70 +70,8 @@
+-		auto current_vc = client->get_voice(vsu.state.guild_id);
++		std::shared_ptr<voiceconn> current_vc;
++		{
++			std::shared_lock lock(client->voice_mutex);
++			auto current = client->connecting_voice_channels.find(vsu.state.guild_id);
++			if (current != client->connecting_voice_channels.end()) {
++				current_vc = current->second;
++			}
++		}
+@@ -77 +84 @@
+-			std::shared_lock lock(client->voice_mutex);
++			std::unique_lock lock(client->voice_mutex);
+@@ -90 +97 @@
+-			std::shared_lock lock(client->voice_mutex);
++			std::unique_lock lock(client->voice_mutex);
+diff --git a/src/dpp/events/voice_server_update.cpp b/src/dpp/events/voice_server_update.cpp
+--- a/src/dpp/events/voice_server_update.cpp
++++ b/src/dpp/events/voice_server_update.cpp
+@@ -48 +48 @@
+-		std::shared_lock lock(client->voice_mutex);
++		std::unique_lock lock(client->voice_mutex);
+diff --git a/src/dpp/voice/enabled/handle_frame.cpp b/src/dpp/voice/enabled/handle_frame.cpp
+--- a/src/dpp/voice/enabled/handle_frame.cpp
++++ b/src/dpp/voice/enabled/handle_frame.cpp
+@@ -211,2 +211,5 @@
+-				creator->queue_work(0, [this, vcp]() {
+-					creator->on_voice_client_platform.call(vcp);
++				auto weak_self = weak_from_this();
++				creator->queue_work(0, [weak_self, vcp]() {
++					if (auto self = weak_self.lock()) {
++						self->creator->on_voice_client_platform.call(vcp);
++					}
+@@ -308,2 +311,5 @@
+-						creator->queue_work(0, [this, vcd]() {
+-							creator->on_voice_client_disconnect.call(vcd);
++						auto weak_self = weak_from_this();
++						creator->queue_work(0, [weak_self, vcd]() {
++							if (auto self = weak_self.lock()) {
++								self->creator->on_voice_client_disconnect.call(vcd);
++							}
+@@ -329,2 +335,5 @@
+-						creator->queue_work(0, [this, vcs]() {
+-							creator->on_voice_client_speaking.call(vcs);
++						auto weak_self = weak_from_this();
++						creator->queue_work(0, [weak_self, vcs]() {
++							if (auto self = weak_self.lock()) {
++								self->creator->on_voice_client_speaking.call(vcs);
++							}
+@@ -427,2 +436,5 @@
+-						creator->queue_work(0, [this, rdy]() {
+-							creator->on_voice_ready.call(rdy);
++						auto weak_self = weak_from_this();
++						creator->queue_work(0, [weak_self, rdy]() {
++							if (auto self = weak_self.lock()) {
++								self->creator->on_voice_ready.call(rdy);
++							}
+@@ -464,0 +477 @@
++					auto weak_self = weak_from_this();
+@@ -468,4 +481,14 @@
+-						[this](socket, const struct socket_events &e) { read_ready(); },
+-						[this](socket, const struct socket_events &e) { write_ready(); },
+-						[this](socket, const struct socket_events &e, int error_code) {
+-							this->close();
++						[weak_self](socket, const struct socket_events &e) {
++							if (auto self = weak_self.lock()) {
++								self->read_ready();
++							}
++						},
++						[weak_self](socket, const struct socket_events &e) {
++							if (auto self = weak_self.lock()) {
++								self->write_ready();
++							}
++						},
++						[weak_self](socket, const struct socket_events &e, int error_code) {
++							if (auto self = weak_self.lock()) {
++								self->close();
++							}
+@@ -539,2 +562,5 @@
+-			creator->queue_work(0, [this, rdy]() {
+-				creator->on_voice_ready.call(rdy);
++			auto weak_self = weak_from_this();
++			creator->queue_work(0, [weak_self, rdy]() {
++				if (auto self = weak_self.lock()) {
++					self->creator->on_voice_ready.call(rdy);
++				}
+diff --git a/src/dpp/voice/enabled/thread.cpp b/src/dpp/voice/enabled/thread.cpp
+--- a/src/dpp/voice/enabled/thread.cpp
++++ b/src/dpp/voice/enabled/thread.cpp
+@@ -57,7 +57,21 @@
+-	owner->start_timer([this](auto handle) {
+-		log(dpp::ll_debug, "Attempting to reconnect voice websocket " + std::to_string(channel_id) + " to wss://" + hostname + "...");
+-		owner->stop_timer(handle);
+-		cleanup();
+-		if (timer_handle) {
+-			owner->stop_timer(timer_handle);
+-			timer_handle = 0;
++	auto weak_self = weak_from_this();
++	auto* cluster = owner;
++	owner->start_timer([weak_self, cluster](auto handle) {
++		cluster->stop_timer(handle);
++		if (auto self = weak_self.lock()) {
++			std::lock_guard reconnect_lock(self->reconnect_mutex);
++			if (self->terminating) {
++				return;
++			}
++			self->log(dpp::ll_debug, "Attempting to reconnect voice websocket " + std::to_string(self->channel_id) + " to wss://" + self->hostname + "...");
++			self->cleanup();
++			if (self->timer_handle) {
++				self->owner->stop_timer(self->timer_handle);
++				self->timer_handle = 0;
++			}
++			self->start = time(nullptr);
++			self->setup();
++			self->terminating = false;
++			self->ssl_connection::connect();
++			self->websocket_client::connect();
++			self->run();
+@@ -65,6 +78,0 @@
+-		start = time(nullptr);
+-		setup();
+-		terminating = false;
+-		ssl_connection::connect();
+-		websocket_client::connect();
+-		run();
+@@ -75 +83,4 @@
+-	ssl_connection::read_loop();
++	auto weak_self = weak_from_this();
++	ssl_connection::read_loop([weak_self]() -> std::shared_ptr<void> {
++		return weak_self.lock();
++	});
+diff --git a/src/dpp/voice/enabled/write_ready.cpp b/src/dpp/voice/enabled/write_ready.cpp
+--- a/src/dpp/voice/enabled/write_ready.cpp
++++ b/src/dpp/voice/enabled/write_ready.cpp
+@@ -116,2 +116,5 @@
+-			creator->queue_work(-1, [this, snd]() {
+-				creator->on_voice_buffer_send.call(snd);
++			auto weak_self = weak_from_this();
++			creator->queue_work(-1, [weak_self, snd]() {
++				if (auto self = weak_self.lock()) {
++					self->creator->on_voice_buffer_send.call(snd);
++				}
+@@ -132,2 +135,5 @@
+-			creator->queue_work(-1, [this, vtm]() {
+-				creator->on_voice_track_marker.call(vtm);
++			auto weak_self = weak_from_this();
++			creator->queue_work(-1, [weak_self, vtm]() {
++				if (auto self = weak_self.lock()) {
++					self->creator->on_voice_track_marker.call(vtm);
++				}

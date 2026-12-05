@@ -1,7 +1,6 @@
 [requires]
 opus/1.4
 rapidjson/cci.20230929
-libcurl/8.20.0
 ffmpeg/6.1.1
 
 [generators]

@@ -15,6 +15,21 @@
     "reaction_image": "🎵",
     "idle_timeout_minutes": 5,
     "gateway_reconnect_timeout_seconds": 180,
+    "playback_retry_attempts": 2,
+    "playback_retry_initial_delay_ms": 1000,
+    "default_volume_percent": 100,
+    "opus_bitrate": 96000,
+    "opus_complexity": 5,
     "log_level": "info"
+  },
+  "youtube_resolver": {
+    "yt_dlp_path": "/absolute/path/to/discord-music-bot-cpp/.runtime/current/yt-dlp-fast",
+    "deno_path": "/absolute/path/to/discord-music-bot-cpp/.runtime/current/deno",
+    "cache_path": "/absolute/path/to/discord-music-bot-cpp/.runtime/cache",
+    "resolve_timeout_seconds": 60,
+    "playlist_timeout_seconds": 60,
+    "prefetch_enabled": true,
+    "force_ipv4": true,
+    "player_clients": ""
   }
 }

@@ -1,6 +1,9 @@
 #pragma once
 
-#include <atomic>
+#include "cancel_predicate.h"
+#include "media_stream_input.h"
+
+#include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <optional>
@@ -10,25 +13,79 @@
 
 struct ExtractedInfo
 {
-  std::string streamUrl;
+  MediaStreamInput stream;
   std::string title;
   std::string webpageUrl;
   bool isLive{false};
-  std::optional<int64_t> durationSec;
 };
 
 struct PlaylistInfo
 {
   std::string playlistTitle;
   std::vector<std::string> videoUrls;
+  bool partial{false};
 };
 
-/// @param startClient  Rotate starting Innertube player-client (default 0).
-[[nodiscard]] std::expected<ExtractedInfo, std::string>
-  extractStreamInfo(std::string_view videoUrl, const std::atomic<bool>& cancelFlag, size_t startClient = 0);
+enum class ExtractorErrorCategory : std::uint8_t
+{
+  Cancelled,
+  Network,
+  RateLimited,
+  Authentication,
+  Unavailable,
+  InvalidInput,
+  NoPlayableStream,
+  Internal
+};
 
-/// @note Values of @p maxResults above 25 are silently clamped to 25.
-[[nodiscard]] std::vector<std::string>
-  searchCandidateUrls(std::string_view query, const std::atomic<bool>& cancelFlag, size_t maxResults = 10);
+struct ExtractorError
+{
+  ExtractorErrorCategory category{ExtractorErrorCategory::Internal};
+  std::string message;
 
-[[nodiscard]] std::optional<PlaylistInfo> extractPlaylistInfo(std::string_view query);
+  [[nodiscard]] bool retryable() const noexcept
+  {
+    return category == ExtractorErrorCategory::Network
+           || category == ExtractorErrorCategory::RateLimited;
+  }
+};
+
+using ExtractorCancelPredicate = CancelPredicate;
+
+enum class ExtractorRequestPriority : std::uint8_t
+{
+  Playback,
+  Command,
+  Speculative,
+};
+
+[[nodiscard]] std::expected<void, ExtractorError> validateResolverRuntime();
+
+// True when the query must go through YouTube search instead of a direct video URL.
+[[nodiscard]] bool isSearchQuery(std::string_view query);
+
+// Extracts and percent-decodes query parameter `name` from `input`, ignoring `#` fragments.
+[[nodiscard]] std::optional<std::string>
+  extractUrlQueryParameter(std::string_view input, std::string_view name);
+
+// Resolves a text query straight to a playable stream in a single yt-dlp invocation,
+// skipping the separate candidate-search pass.
+[[nodiscard]] std::expected<ExtractedInfo, ExtractorError> resolveSearchQueryDirect(
+  std::string_view query,
+  const ExtractorCancelPredicate& cancelRequested,
+  ExtractorRequestPriority priority = ExtractorRequestPriority::Playback);
+
+[[nodiscard]] std::expected<ExtractedInfo, ExtractorError> extractStreamInfo(
+  std::string_view videoUrl,
+  const ExtractorCancelPredicate& cancelRequested,
+  ExtractorRequestPriority priority = ExtractorRequestPriority::Playback);
+
+// @note Values of @p maxResults above 25 are silently clamped to 25.
+[[nodiscard]] std::expected<std::vector<std::string>, ExtractorError> searchCandidateUrls(
+  std::string_view query,
+  const ExtractorCancelPredicate& cancelRequested,
+  size_t maxResults = 10,
+  ExtractorRequestPriority priority = ExtractorRequestPriority::Playback);
+
+[[nodiscard]] std::expected<std::optional<PlaylistInfo>, ExtractorError>
+  extractPlaylistInfo(std::string_view query, const ExtractorCancelPredicate& cancelRequested);

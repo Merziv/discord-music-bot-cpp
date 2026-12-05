@@ -1,0 +1,25 @@
+# Template: set User= and every /path/to/ path before installing to /etc/systemd/system/.
+[Unit]
+Description=Discord Music Bot (C++)
+After=network-online.target
+Wants=network-online.target
+# Never give up restarting: disable the start-rate limiter so a burst of
+# fast restarts can't push the unit into a permanent "failed" state.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=your-user
+WorkingDirectory=/path/to/discord-music-bot-cpp
+# A deterministic verification failure leaves the unit inactive instead of
+# hashing the same invalid runtime every five seconds under Restart=always.
+ExecCondition=/path/to/discord-music-bot-cpp/scripts/manage-resolver-runtime.sh verify
+ExecStart=/path/to/discord-music-bot-cpp/build/music_bot /path/to/discord-music-bot-cpp/config.json
+Restart=always
+RestartSec=5
+# Give the bot time to finish a clean shutdown on stop
+TimeoutStopSec=20
+KillSignal=SIGTERM
+
+[Install]
+WantedBy=multi-user.target

@@ -1,14 +1,18 @@
 #include "config_manager.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <expected>
+#include <filesystem>
 #include <format>
 #include <fstream>
 #include <optional>
 #include <rapidjson/document.h>
 #include <rapidjson/error/en.h>
 #include <sstream>
+#include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace config {
 
@@ -47,6 +51,35 @@ std::optional<ConfigManager> g_globalConfig;
   return std::nullopt;
 }
 
+[[nodiscard]] std::expected<int, std::string> getBoundedInt(
+  const rapidjson::Value& obj,
+  const char* key,
+  std::string_view section,
+  int defaultValue,
+  int minimum,
+  int maximum)
+{
+  if (!obj.HasMember(key))
+  {
+    return defaultValue;
+  }
+
+  const auto& value = obj[key];
+  const std::string fieldName = std::format("{}.{}", section, key);
+  if (!value.IsInt())
+  {
+    return std::unexpected(std::format("Field {} must be an integer", fieldName));
+  }
+
+  const int integer = value.GetInt();
+  if (integer < minimum || integer > maximum)
+  {
+    return std::unexpected(
+      std::format("Field {} must be between {} and {}", fieldName, minimum, maximum));
+  }
+  return integer;
+}
+
 [[nodiscard]] const rapidjson::Value* getObject(const rapidjson::Value& obj, const char* key)
 {
   if (obj.HasMember(key) && obj[key].IsObject())
@@ -54,6 +87,106 @@ std::optional<ConfigManager> g_globalConfig;
     return &obj[key];
   }
   return nullptr;
+}
+
+[[nodiscard]] std::expected<std::string, std::string>
+  getRequiredAbsolutePath(const rapidjson::Value& obj, const char* key)
+{
+  const std::string fieldName = std::format("youtube_resolver.{}", key);
+  if (!obj.HasMember(key))
+  {
+    return std::unexpected(std::format("Missing required field: {}", fieldName));
+  }
+
+  if (!obj[key].IsString())
+  {
+    return std::unexpected(std::format("Field {} must be a string", fieldName));
+  }
+
+  std::string value{obj[key].GetString(), obj[key].GetStringLength()};
+  if (value.empty())
+  {
+    return std::unexpected(std::format("Field {} must not be empty", fieldName));
+  }
+  if (value.find('\0') != std::string::npos)
+  {
+    return std::unexpected(std::format("Field {} must not contain a NUL byte", fieldName));
+  }
+  if (!std::filesystem::path{value}.is_absolute())
+  {
+    return std::unexpected(std::format("Field {} must be an absolute path", fieldName));
+  }
+
+  return value;
+}
+
+[[nodiscard]] std::expected<std::chrono::seconds, std::string> getPositiveSeconds(
+  const rapidjson::Value& obj, const char* key, std::chrono::seconds defaultValue)
+{
+  if (!obj.HasMember(key))
+  {
+    return defaultValue;
+  }
+
+  const std::string fieldName = std::format("youtube_resolver.{}", key);
+  if (!obj[key].IsInt())
+  {
+    return std::unexpected(std::format("Field {} must be an integer", fieldName));
+  }
+
+  const int value = obj[key].GetInt();
+  if (value <= 0)
+  {
+    return std::unexpected(std::format("Field {} must be greater than zero", fieldName));
+  }
+
+  return std::chrono::seconds{value};
+}
+
+[[nodiscard]] std::expected<bool, std::string>
+  getOptionalBool(const rapidjson::Value& obj, const char* key, bool defaultValue)
+{
+  if (!obj.HasMember(key))
+  {
+    return defaultValue;
+  }
+
+  const std::string fieldName = std::format("youtube_resolver.{}", key);
+  if (!obj[key].IsBool())
+  {
+    return std::unexpected(std::format("Field {} must be a boolean", fieldName));
+  }
+
+  return obj[key].GetBool();
+}
+
+// Constrained to a yt-dlp client-name list so it cannot smuggle extra CLI arguments.
+[[nodiscard]] std::expected<std::string, std::string>
+  getOptionalClientList(const rapidjson::Value& obj, const char* key, std::string defaultValue)
+{
+  if (!obj.HasMember(key))
+  {
+    return defaultValue;
+  }
+
+  const std::string fieldName = std::format("youtube_resolver.{}", key);
+  if (!obj[key].IsString())
+  {
+    return std::unexpected(std::format("Field {} must be a string", fieldName));
+  }
+
+  std::string value{obj[key].GetString(), obj[key].GetStringLength()};
+  const bool valid = std::ranges::all_of(value, [](unsigned char character) {
+    return std::isalnum(character) != 0 || character == '_' || character == '-'
+           || character == ',' || character == '+';
+  });
+  if (!valid)
+  {
+    return std::unexpected(
+      std::format("Field {} may only contain yt-dlp client names separated by commas", fieldName));
+  }
+
+  return value;
 }
 
 // Accepts either:
@@ -101,7 +234,8 @@ std::optional<ConfigManager> g_globalConfig;
 // Accepts either:
 //   "key": 123                     — plain number
 //   "key": { "label": 123 }       — object with one descriptive key (value is the ID)
-[[nodiscard]] std::optional<uint64_t> getAnnotatedUint64(const rapidjson::Value& obj, const char* key)
+[[nodiscard]] std::optional<uint64_t>
+  getAnnotatedUint64(const rapidjson::Value& obj, const char* key)
 {
   if (!obj.HasMember(key))
   {
@@ -152,10 +286,11 @@ std::expected<ConfigManager, std::string> ConfigManager::loadFromFile(std::strin
 
   if (doc.HasParseError())
   {
-    return std::unexpected(std::format(
-      "JSON parse error at offset {}: {}",
-      doc.GetErrorOffset(),
-      rapidjson::GetParseError_En(doc.GetParseError())));
+    return std::unexpected(
+      std::format(
+        "JSON parse error at offset {}: {}",
+        doc.GetErrorOffset(),
+        rapidjson::GetParseError_En(doc.GetParseError())));
   }
 
   if (!doc.IsObject())
@@ -251,6 +386,35 @@ std::expected<ConfigManager, std::string> ConfigManager::loadFromFile(std::strin
       cfg.bot.gatewayReconnectTimeout = std::chrono::minutes(3);
     }
 
+    if (auto val = getInt(*botSection, "default_volume_percent"))
+    {
+      cfg.bot.defaultVolumePercent = std::clamp(*val, 0, 200);
+    }
+
+    if (auto val = getInt(*botSection, "playback_retry_attempts"))
+    {
+      cfg.bot.playbackRetryAttempts = std::clamp(*val, 0, 5);
+    }
+
+    if (auto val = getInt(*botSection, "playback_retry_initial_delay_ms"))
+    {
+      cfg.bot.playbackRetryInitialDelay = std::chrono::milliseconds(std::clamp(*val, 100, 10000));
+    }
+
+    auto opusBitrate = getBoundedInt(*botSection, "opus_bitrate", "bot", 96000, 6000, 512000);
+    if (!opusBitrate)
+    {
+      return std::unexpected(opusBitrate.error());
+    }
+    cfg.bot.opusBitrate = *opusBitrate;
+
+    auto opusComplexity = getBoundedInt(*botSection, "opus_complexity", "bot", 5, 0, 10);
+    if (!opusComplexity)
+    {
+      return std::unexpected(opusComplexity.error());
+    }
+    cfg.bot.opusComplexity = *opusComplexity;
+
     if (auto val = getString(*botSection, "log_level"))
     {
       if (*val == "debug")
@@ -276,7 +440,78 @@ std::expected<ConfigManager, std::string> ConfigManager::loadFromFile(std::strin
     return std::unexpected("Missing required section: bot");
   }
 
-  manager._loaded = true;
+  const auto* resolverSection = getObject(doc, "youtube_resolver");
+  if (resolverSection == nullptr)
+  {
+    if (doc.HasMember("youtube_resolver"))
+    {
+      return std::unexpected("Section youtube_resolver must be a JSON object");
+    }
+    return std::unexpected("Missing required section: youtube_resolver");
+  }
+
+  auto ytDlpPath = getRequiredAbsolutePath(*resolverSection, "yt_dlp_path");
+  if (!ytDlpPath)
+  {
+    return std::unexpected(ytDlpPath.error());
+  }
+
+  auto denoPath = getRequiredAbsolutePath(*resolverSection, "deno_path");
+  if (!denoPath)
+  {
+    return std::unexpected(denoPath.error());
+  }
+
+  auto cachePath = getRequiredAbsolutePath(*resolverSection, "cache_path");
+  if (!cachePath)
+  {
+    return std::unexpected(cachePath.error());
+  }
+
+  auto resolveTimeout = getPositiveSeconds(
+    *resolverSection, "resolve_timeout_seconds", cfg.youtubeResolver.resolveTimeout);
+  if (!resolveTimeout)
+  {
+    return std::unexpected(resolveTimeout.error());
+  }
+
+  auto playlistTimeout = getPositiveSeconds(
+    *resolverSection, "playlist_timeout_seconds", cfg.youtubeResolver.playlistTimeout);
+  if (!playlistTimeout)
+  {
+    return std::unexpected(playlistTimeout.error());
+  }
+
+  auto prefetchEnabled =
+    getOptionalBool(*resolverSection, "prefetch_enabled", cfg.youtubeResolver.prefetchEnabled);
+  if (!prefetchEnabled)
+  {
+    return std::unexpected(prefetchEnabled.error());
+  }
+
+  auto forceIpv4 =
+    getOptionalBool(*resolverSection, "force_ipv4", cfg.youtubeResolver.forceIpv4);
+  if (!forceIpv4)
+  {
+    return std::unexpected(forceIpv4.error());
+  }
+
+  auto playerClients = getOptionalClientList(
+    *resolverSection, "player_clients", cfg.youtubeResolver.playerClients);
+  if (!playerClients)
+  {
+    return std::unexpected(playerClients.error());
+  }
+
+  cfg.youtubeResolver.ytDlpPath = std::move(*ytDlpPath);
+  cfg.youtubeResolver.denoPath = std::move(*denoPath);
+  cfg.youtubeResolver.cachePath = std::move(*cachePath);
+  cfg.youtubeResolver.resolveTimeout = *resolveTimeout;
+  cfg.youtubeResolver.playlistTimeout = *playlistTimeout;
+  cfg.youtubeResolver.prefetchEnabled = *prefetchEnabled;
+  cfg.youtubeResolver.forceIpv4 = *forceIpv4;
+  cfg.youtubeResolver.playerClients = std::move(*playerClients);
+
   return manager;
 }
 
@@ -287,6 +522,11 @@ ConfigManager& getConfig()
     throw std::runtime_error("Config not loaded. Call setGlobalConfig() first.");
   }
   return *g_globalConfig;
+}
+
+const YoutubeResolverConfig& youtubeResolverConfig()
+{
+  return getConfig().youtubeResolver();
 }
 
 void setGlobalConfig(ConfigManager manager)

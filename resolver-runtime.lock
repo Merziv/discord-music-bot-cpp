@@ -1,0 +1,13 @@
+# Pinned resolver runtimes for scripts/manage-resolver-runtime.sh.
+# Archive checksums are published with the upstream releases; the extracted Deno
+# binary checksum additionally pins the exact executable installed from its archive.
+YT_DLP_VERSION='2026.08.19'
+YT_DLP_ASSET='yt-dlp'
+YT_DLP_URL='https://github.com/yt-dlp/yt-dlp/releases/download/2026.08.19/yt-dlp'
+YT_DLP_SHA256='1fa6733c37ea6fb51c99ad8fe785e7b7e5f3246c9b980230329d4fb72ed8d4d6'
+
+DENO_VERSION='2.9.5'
+DENO_ASSET='deno-x86_64-unknown-linux-gnu.zip'
+DENO_URL='https://github.com/denoland/deno/releases/download/v2.9.5/deno-x86_64-unknown-linux-gnu.zip'
+DENO_SHA256='8b010a3b1a4a0188a67cdb8a7a27348b2a501af78aec7fc74f2ace167368d530'
+DENO_BINARY_SHA256='dc480c462c8c3582524f3e75c160613d0a975e1f66b5465995d58bae236da7d3'

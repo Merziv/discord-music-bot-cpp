@@ -1,2 +1,0 @@
-# No Python runtime dependencies are required for playback.
-# This file is kept only for compatibility with previous setup scripts.

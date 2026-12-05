@@ -35,6 +35,7 @@ deactivate_conanrun.sh
 Find*.cmake
 
 .cache/
+.runtime/
 .clangd
 .clang*
 
@@ -59,3 +60,8 @@ music_bot
 
 .DS_Store
 Thumbs.db
+
+# Local machine/VM setup files (kept outside the project change set)
+/config
+/forvscodesettingjson
+/gcloud_vm_ssh_setup_guide.txt

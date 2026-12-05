@@ -1,5 +1,7 @@
 #pragma once
 
+#include "audio_logging.h"
+
 #include <chrono>
 #include <cstdint>
 #include <expected>
@@ -9,13 +11,7 @@
 
 namespace config {
 
-enum class LogLevel : std::uint8_t
-{
-  Debug,
-  Info,
-  Warn,
-  Error
-};
+using LogLevel = audio::logging::Level;
 
 struct BotConfig
 {
@@ -28,18 +24,36 @@ struct BotConfig
   std::string botReactionImage;
   std::chrono::minutes idleTimeout{5};
   std::chrono::seconds gatewayReconnectTimeout{std::chrono::minutes(3)};
+  int playbackRetryAttempts{2};
+  std::chrono::milliseconds playbackRetryInitialDelay{1000};
+  int defaultVolumePercent{100};
+  int opusBitrate{96000};
+  int opusComplexity{5};
   LogLevel logLevel{LogLevel::Info};
+};
+
+struct YoutubeResolverConfig
+{
+  std::string ytDlpPath;
+  std::string denoPath;
+  std::string cachePath;
+  std::chrono::seconds resolveTimeout{60};
+  std::chrono::seconds playlistTimeout{60};
+  bool prefetchEnabled{true};
+  bool forceIpv4{true};
+  // Comma-separated yt-dlp youtube player clients; empty keeps yt-dlp's own default order.
+  std::string playerClients;
 };
 
 struct AppConfig
 {
   BotConfig bot;
+  YoutubeResolverConfig youtubeResolver;
 };
 
 class ConfigManager
 {
   AppConfig _config;
-  bool _loaded{false};
 
 public:
   ConfigManager() = default;
@@ -47,23 +61,19 @@ public:
   [[nodiscard]] static std::expected<ConfigManager, std::string>
     loadFromFile(std::string_view filePath);
 
-  [[nodiscard]] const AppConfig& config() const noexcept
-  {
-    return _config;
-  }
-
   [[nodiscard]] const BotConfig& bot() const noexcept
   {
     return _config.bot;
   }
 
-  [[nodiscard]] bool isLoaded() const noexcept
+  [[nodiscard]] const YoutubeResolverConfig& youtubeResolver() const noexcept
   {
-    return _loaded;
+    return _config.youtubeResolver;
   }
 };
 
 ConfigManager& getConfig();
+[[nodiscard]] const YoutubeResolverConfig& youtubeResolverConfig();
 void setGlobalConfig(ConfigManager manager);
 
 }  // namespace config
