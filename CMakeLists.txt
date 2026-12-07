@@ -175,6 +175,8 @@ if(BUILD_TESTING)
   )
   target_include_directories(config_manager_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(config_manager_tests PRIVATE rapidjson)
+  target_compile_definitions(config_manager_tests PRIVATE
+    MUSIC_BOT_EXAMPLE_CONFIG="${CMAKE_CURRENT_SOURCE_DIR}/config.example.json")
   music_bot_apply_warnings(config_manager_tests)
   add_test(NAME config_manager COMMAND config_manager_tests)
 

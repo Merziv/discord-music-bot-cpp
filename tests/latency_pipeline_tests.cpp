@@ -7,6 +7,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <format>
 #include <future>
 #include <iostream>
 #include <mutex>
@@ -445,6 +446,16 @@ void testVoiceReadyPolicyPreservesInitialAndCompletedSessionPrefetch()
     voice_session::pendingDisconnectAction(43, failedPending) == PendingDisconnectAction::Ignore);
 }
 
+void testOnlyResolverBlocksStopTheQueue()
+{
+  using enum ExtractorErrorCategory;
+  const std::string botCheck = std::format("YouTube {}", BOT_VERIFICATION_REQUIRED);
+  REQUIRE(voice_session::blocksAllLookups({.category = RateLimited, .message = "rate limited"}));
+  REQUIRE(voice_session::blocksAllLookups({.category = Authentication, .message = botCheck}));
+  REQUIRE(!voice_session::blocksAllLookups({.category = Authentication, .message = "sign in"}));
+  REQUIRE(!voice_session::blocksAllLookups({.category = Network, .message = botCheck}));
+}
+
 void testRepeatPreparationPrecedesFrontPublication()
 {
   std::atomic<int> calls{};
@@ -632,7 +643,7 @@ void testFrontMutationsDiscardLateObsoleteSuccess()
     }
     else
     {
-      auto replacement = queue.waitForItem(2s);
+      auto replacement = queue.waitForClaimableItem(2s) ? queue.claimFront() : std::nullopt;
       REQUIRE(replacement.has_value());
       REQUIRE(replacement->query == "replacement");
       auto result = coordinator.acquire(
@@ -654,6 +665,7 @@ int main()
 {
   testInitialOverlapAndPreparedHandoff();
   testVoiceReadyPolicyPreservesInitialAndCompletedSessionPrefetch();
+  testOnlyResolverBlocksStopTheQueue();
   testRepeatPreparationPrecedesFrontPublication();
   testClearCancelsDelayedPreparation();
   testFrontMutationsDiscardLateObsoleteSuccess();

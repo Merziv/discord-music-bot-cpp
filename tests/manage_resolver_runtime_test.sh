@@ -125,8 +125,7 @@ EOF
     work_dir="$(mktemp -d "${RUNTIME_ROOT}/.install.XXXXXXXX")"
     install_yt_dlp_fastpath "$(yt_dlp_release_dir)"
     install_pair_generation
-    migrate_current_wrappers
-    ensure_fastpath_wrapper
+    link_current_runtimes
     activate_pair_generation
   )
 }
@@ -188,28 +187,28 @@ assert_verify_passes "Test 4 (verify waits for .install.lock)"
 wait "${lock_holder_pid}" || fail "Test 4: lock holder subshell failed"
 printf 'PASS: Test 4\n'
 
-# Test 5: verify passes with shared flock on read-only .runtime and read-only .install.lock.
+# Test 5: verify passes with shared flock on read-only .runtime, .install.lock and cache; a cache
+# problem must not block the systemd ExecCondition, the bot reports it at startup instead.
 chmod 0444 -- "${tmp_root}/.runtime/.install.lock"
+chmod 0555 -- "${tmp_root}/.runtime/cache"
 chmod 0555 -- "${tmp_root}/.runtime"
-assert_verify_passes "Test 5 (read-only .runtime and .install.lock)"
+assert_verify_passes "Test 5 (read-only .runtime, .install.lock and cache)"
 chmod 0755 -- "${tmp_root}/.runtime"
+chmod 0755 -- "${tmp_root}/.runtime/cache"
 chmod 0644 -- "${tmp_root}/.runtime/.install.lock"
 printf 'PASS: Test 5\n'
 
-# Test 6: install_generation upgrades an active legacy 2-link generation safely.
-gen_dir="${tmp_root}/.runtime/generations/yt-dlp-2026.08.19-yt-dlp--deno-2.9.5"
-rm -f -- "${gen_dir}/yt-dlp-fast"
+# Test 6: install repairs missing or retargeted current/ links.
+rm -f -- "${tmp_root}/.runtime/current/yt-dlp-fast"
+ln -sfn -- '../releases/deno/2.9.5/deno' "${tmp_root}/.runtime/current/deno"
+assert_verify_fails "Test 6 setup (broken current links)"
 (
   export RUNTIME_MANAGER_ROOT="${tmp_root}"
   # shellcheck source=../scripts/manage-resolver-runtime.sh
   source "${MANAGER_SCRIPT}"
-  load_lock_file
-  work_dir="$(mktemp -d "${RUNTIME_ROOT}/.install.XXXXXXXX")"
-  install_pair_generation
+  link_current_runtimes
 )
-assert_verify_passes "Test 6 (legacy 2-link generation upgrade)"
-leftover_migrating="$(find "${tmp_root}/.runtime/generations" -maxdepth 1 -name '*.migrating.*')"
-[[ -z "${leftover_migrating}" ]] || fail "Test 6: leftover migrating generation directory found: ${leftover_migrating}"
+assert_verify_passes "Test 6 (current links repaired)"
 printf 'PASS: Test 6\n'
 
 # Test 7: upgrading an existing pre-manifest fastpath (missing .fastpath.sha256 + stale src) succeeds cleanly.

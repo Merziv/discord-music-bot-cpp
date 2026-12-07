@@ -39,6 +39,14 @@ QueueItem makeItem(std::string query)
   };
 }
 
+// Claims like the voice session loop, which republishes the front after every claim.
+std::optional<QueueItem> claimNext(MusicQueueManager& queue)
+{
+  auto item = queue.claimFront();
+  queue.publishFrontChange();
+  return item;
+}
+
 void testGainRamp()
 {
   {
@@ -82,18 +90,25 @@ void testQueueSessionState()
   MusicQueueManager queue;
   queue.enqueue(makeItem("first"));
   queue.setDisconnected(true);
-  REQUIRE(!queue.waitForItem(std::chrono::milliseconds(0)));
+  REQUIRE(!queue.waitForClaimableItem(std::chrono::milliseconds(0)));
+  REQUIRE(!queue.claimFront());
   REQUIRE(queue.size() == 1);
 
+  // Settings chosen while the bot is still joining must survive the new session.
   queue.setDefaultVolumePercent(125);
   queue.setVolumePercent(40);
   queue.setRepeatMode(RepeatMode::All);
   queue.resetForNewSession();
 
+  REQUIRE(queue.volumePercent() == 40);
+  REQUIRE(queue.repeatMode() == RepeatMode::All);
+  REQUIRE(queue.waitForClaimableItem(std::chrono::milliseconds(0)));
+  auto item = queue.claimFront();
+  REQUIRE(item && item->query == "first");
+
+  queue.resetPlaybackSettings();
   REQUIRE(queue.volumePercent() == 125);
   REQUIRE(queue.repeatMode() == RepeatMode::Off);
-  auto item = queue.waitForItem(std::chrono::milliseconds(0));
-  REQUIRE(item && item->query == "first");
 }
 
 void testQueueIdentityAndTimestamps()
@@ -111,7 +126,7 @@ void testQueueIdentityAndTimestamps()
 
   REQUIRE(input.itemId == 0);
   REQUIRE(input.enqueuedAt == std::chrono::steady_clock::time_point{});
-  auto first = queue.dequeue();
+  auto first = claimNext(queue);
   REQUIRE(first.has_value());
   REQUIRE(first->itemId != 0);
   REQUIRE(first->commandReceivedAt == commandReceivedAt);
@@ -121,7 +136,7 @@ void testQueueIdentityAndTimestamps()
   const auto firstItemId = first->itemId;
   const auto firstEnqueuedAt = first->enqueuedAt;
   queue.enqueue(*first);
-  auto repeated = queue.dequeue();
+  auto repeated = claimNext(queue);
   REQUIRE(repeated.has_value());
   REQUIRE(repeated->itemId > firstItemId);
   REQUIRE(repeated->commandReceivedAt == commandReceivedAt);
@@ -129,9 +144,9 @@ void testQueueIdentityAndTimestamps()
 
   queue.enqueue(makeItem("tail"));
   queue.enqueueBatchAtFront({makeItem("front-a"), makeItem("front-b")});
-  auto frontA = queue.dequeue();
-  auto frontB = queue.dequeue();
-  auto tail = queue.dequeue();
+  auto frontA = claimNext(queue);
+  auto frontB = claimNext(queue);
+  auto tail = claimNext(queue);
   REQUIRE(frontA && frontA->query == "front-a");
   REQUIRE(frontB && frontB->query == "front-b");
   REQUIRE(tail && tail->query == "tail");
@@ -163,7 +178,7 @@ void testQueueIdentitySurvivesReordering()
   queue.shuffle();
   for (size_t index = 0; index < 3; ++index)
   {
-    auto item = queue.dequeue();
+    auto item = claimNext(queue);
     REQUIRE(item.has_value());
     if (item->query == "a")
     {
@@ -232,59 +247,23 @@ void testQueueFrontNotifications()
   REQUIRE(snapshots.size() == notificationCount);
 }
 
-void testPerItemEnqueueNotifications()
-{
-  MusicQueueManager queue;
-  std::vector<QueueItem> enqueued;
-  queue.setEnqueueCallback([&](const QueueItem& item) {
-    REQUIRE(queue.size() >= 1);
-    enqueued.push_back(item);
-  });
-
-  auto single = makeItem("single");
-  single.commandReceivedAt = std::chrono::steady_clock::now() - std::chrono::seconds(1);
-  queue.enqueue(single);
-  queue.enqueueAtFront(makeItem("front"));
-  queue.enqueueBatch({makeItem("batch-a"), makeItem("batch-b")});
-  queue.enqueueBatchAtFront({makeItem("front-a"), makeItem("front-b")});
-
-  REQUIRE(enqueued.size() == 6);
-  for (size_t index = 0; index < enqueued.size(); ++index)
-  {
-    REQUIRE(enqueued[index].itemId == index + 1);
-    REQUIRE(enqueued[index].enqueuedAt != std::chrono::steady_clock::time_point{});
-  }
-  REQUIRE(enqueued.front().commandReceivedAt == single.commandReceivedAt);
-
-  queue.setEnqueueCallback({});
-  queue.enqueue(makeItem("unobserved"));
-  REQUIRE(enqueued.size() == 6);
-}
-
 void testQueueRemovalNotificationsAndRepeatSkipGeneration()
 {
   MusicQueueManager queue;
-  std::vector<QueueItem> enqueued;
   std::vector<std::uint64_t> removed;
-  queue.setEnqueueCallback([&](const QueueItem& item) { enqueued.push_back(item); });
   queue.setRemovalCallback([&](const std::vector<std::uint64_t>& itemIds) {
     REQUIRE(queue.size() <= 3);
     removed.insert(removed.end(), itemIds.begin(), itemIds.end());
   });
 
   queue.enqueueBatch({makeItem("a"), makeItem("b"), makeItem("c")});
-  REQUIRE(enqueued.size() == 3);
+  // Batch items receive consecutive identities in queue order.
+  const auto a = queue.frontSnapshot().item->itemId;
   REQUIRE(queue.remove(2));
-  REQUIRE((removed == std::vector<std::uint64_t>{enqueued[1].itemId}));
+  REQUIRE((removed == std::vector<std::uint64_t>{a + 1}));
   REQUIRE(queue.removeRange(1, 1) == 1);
   queue.clear();
-  REQUIRE(
-    (removed
-     == std::vector<std::uint64_t>{
-       enqueued[1].itemId,
-       enqueued[0].itemId,
-       enqueued[2].itemId,
-     }));
+  REQUIRE((removed == std::vector<std::uint64_t>{a + 1, a, a + 2}));
 
   const auto playbackSkipGeneration = queue.skipGeneration();
   queue.setPlaying(true);
@@ -293,13 +272,12 @@ void testQueueRemovalNotificationsAndRepeatSkipGeneration()
   REQUIRE(
     !queue.enqueueRepeatIfUnskipped(makeItem("skipped-repeat"), true, playbackSkipGeneration));
 
-  const auto previousLastItemId = enqueued.back().itemId;
   auto repeated =
     queue.enqueueRepeatIfUnskipped(makeItem("fresh-repeat"), true, queue.skipGeneration());
   REQUIRE(repeated.has_value());
   REQUIRE(repeated->query == "fresh-repeat");
-  REQUIRE(repeated->itemId > previousLastItemId);
-  REQUIRE(repeated->itemId == enqueued.back().itemId);
+  REQUIRE(repeated->itemId > a + 2);
+  REQUIRE(queue.frontSnapshot().item->itemId == repeated->itemId);
 
   MusicQueueManager orderedQueue;
   bool preparedBeforePublication = false;
@@ -349,27 +327,17 @@ void testQueueCallbackReentryAndSilentClaims()
   removeFromCallback = true;
   queue.enqueue(makeItem("reentrant"));
   REQUIRE(callbackCount == 3);
-  REQUIRE(!queue.hasItems());
+  REQUIRE(queue.size() == 0);
 
   std::vector<QueueFrontSnapshot> claims;
   MusicQueueManager claimQueue;
   claimQueue.setFrontChangeCallback(
     [&](const QueueFrontSnapshot& snapshot) { claims.push_back(snapshot); });
-  claimQueue.enqueue(makeItem("dequeue"));
-  const auto notificationsBeforeDequeue = claims.size();
-  const auto revisionBeforeDequeue = claims.back().revision;
-  REQUIRE(claimQueue.dequeue().has_value());
-  REQUIRE(claims.size() == notificationsBeforeDequeue + 1);
-  const auto afterDequeue = claimQueue.frontSnapshot();
-  REQUIRE(afterDequeue.revision > revisionBeforeDequeue);
-  REQUIRE(!afterDequeue.item);
-  REQUIRE(claims.back().revision == afterDequeue.revision);
-  REQUIRE(!claims.back().item);
-
   claimQueue.enqueue(makeItem("wait"));
   const auto notificationsBeforeWait = claims.size();
   const auto revisionBeforeWait = claims.back().revision;
-  REQUIRE(claimQueue.waitForItem(std::chrono::milliseconds(0)).has_value());
+  REQUIRE(claimQueue.waitForClaimableItem(std::chrono::milliseconds(0)));
+  REQUIRE(claimQueue.claimFront().has_value());
   REQUIRE(claims.size() == notificationsBeforeWait);
   REQUIRE(claimQueue.frontSnapshot().revision > revisionBeforeWait);
   claimQueue.publishFrontChange();
@@ -399,7 +367,7 @@ void testQueueClaimWaitsForFrontPublication()
   });
 
   auto waiter = std::async(std::launch::async, [&] {
-    auto item = queue.waitForItem(2s);
+    auto item = queue.waitForClaimableItem(2s) ? queue.claimFront() : std::nullopt;
     claimed.store(item && item->query == "guarded", std::memory_order_release);
   });
   auto enqueuer = std::async(std::launch::async, [&] { queue.enqueue(makeItem("guarded")); });
@@ -468,7 +436,8 @@ void testInterruptedRestoreHonorsSkipGeneration()
 
   MusicQueueManager queue;
   queue.enqueue(makeItem("interrupted"));
-  const auto original = queue.waitForItem(0ms);
+  REQUIRE(queue.waitForClaimableItem(0ms));
+  const auto original = queue.claimFront();
   REQUIRE(original.has_value());
   const auto originalId = original->itemId;
   const auto playbackSkipGeneration = queue.skipGeneration();
@@ -481,7 +450,8 @@ void testInterruptedRestoreHonorsSkipGeneration()
   REQUIRE(restored->itemId != originalId);
   REQUIRE(queue.size() == 1);
 
-  auto claimedAgain = queue.dequeue();
+  queue.resetForNewSession();
+  auto claimedAgain = queue.claimFront();
   REQUIRE(claimedAgain.has_value());
   queue.requestSkip();
   REQUIRE(!queue.restoreAtFrontIfSkipGeneration(
@@ -571,31 +541,6 @@ void testCallbackUnregistrationWaitsWithoutLockInversion()
 void testItemCallbackUnregistrationWaitsForInvocation()
 {
   using namespace std::chrono_literals;
-
-  {
-    MusicQueueManager queue;
-    std::binary_semaphore callbackEntered(0);
-    std::binary_semaphore releaseCallback(0);
-    std::atomic<int> invocations{};
-    queue.setEnqueueCallback([&](const QueueItem&) {
-      invocations.fetch_add(1, std::memory_order_acq_rel);
-      callbackEntered.release();
-      releaseCallback.acquire();
-    });
-
-    auto enqueuer = std::async(std::launch::async, [&] { queue.enqueue(makeItem("callback")); });
-    callbackEntered.acquire();
-    auto unregister = std::async(std::launch::async, [&] { queue.setEnqueueCallback({}); });
-    REQUIRE(unregister.wait_for(30ms) == std::future_status::timeout);
-    releaseCallback.release();
-    REQUIRE(enqueuer.wait_for(1s) == std::future_status::ready);
-    enqueuer.get();
-    REQUIRE(unregister.wait_for(1s) == std::future_status::ready);
-    unregister.get();
-
-    queue.enqueue(makeItem("after-unregister"));
-    REQUIRE(invocations.load(std::memory_order_acquire) == 1);
-  }
 
   {
     MusicQueueManager queue;
@@ -826,9 +771,12 @@ void testQueueResumeAndFrontPublishHaveNoLostWakeup()
   {
     MusicQueueManager queue;
     std::atomic<int> enqueuedCount{0};
-    queue.setFrontChangeCallback([](const QueueFrontSnapshot&) {});
-    queue.setEnqueueCallback(
-      [&](const QueueItem&) { enqueuedCount.fetch_add(1, std::memory_order_release); });
+    queue.setFrontChangeCallback([&](const QueueFrontSnapshot& snapshot) {
+      if (snapshot.item)
+      {
+        enqueuedCount.fetch_add(1, std::memory_order_release);
+      }
+    });
 
     constexpr int ITERATIONS = 50;
     const auto startedAt = std::chrono::steady_clock::now();
@@ -837,7 +785,7 @@ void testQueueResumeAndFrontPublishHaveNoLostWakeup()
       for (int i = 1; i <= ITERATIONS; ++i)
       {
         queue.enqueue(makeItem("item-" + std::to_string(i)));
-        while (queue.hasItems())
+        while (queue.size() != 0)
         {
           std::this_thread::yield();
         }
@@ -871,7 +819,6 @@ int main()
   testQueueIdentityAndTimestamps();
   testQueueIdentitySurvivesReordering();
   testQueueFrontNotifications();
-  testPerItemEnqueueNotifications();
   testQueueRemovalNotificationsAndRepeatSkipGeneration();
   testQueueCallbackReentryAndSilentClaims();
   testQueueClaimWaitsForFrontPublication();

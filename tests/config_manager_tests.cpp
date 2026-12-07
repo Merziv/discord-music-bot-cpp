@@ -9,6 +9,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace {
 
@@ -183,8 +184,133 @@ void testPrefetchCanBeDisabled()
   require(!result->youtubeResolver().prefetchEnabled, "prefetch setting was not disabled");
 }
 
+constexpr std::string_view kResolverSection = R"("youtube_resolver": {
+      "yt_dlp_path": "/opt/yt-dlp", "deno_path": "/opt/deno", "cache_path": "/var/cache"
+    })";
+
+[[nodiscard]] std::string botJson(std::string_view botFields)
+{
+  return std::format(
+    R"({{"bot": {{"token": "test-token", {}}}, {}}})", botFields, kResolverSection);
+}
+
+void testDeployedBotConfigShape()
+{
+  auto result =
+    loadConfig(botJson(R"("command_channel_ids": [112233445566778899, 998877665544332211],
+      "idle_timeout_minutes": 5,
+      "gateway_reconnect_timeout_seconds": 180,
+      "log_level": "debug")"));
+  require(result.has_value(), result ? "" : result.error());
+  const auto& bot = result->bot();
+  require(
+    bot.commandChannelIds == std::vector<uint64_t>{112233445566778899, 998877665544332211},
+    "command channel IDs were not loaded");
+  require(bot.responseChannelId == 0, "response channel should default to unset");
+  require(bot.idleTimeout == std::chrono::minutes{5}, "idle timeout was not loaded");
+  require(
+    bot.gatewayReconnectTimeout == std::chrono::seconds{180}, "gateway timeout was not loaded");
+  require(bot.logLevel == config::LogLevel::Debug, "log level was not loaded");
+  require(bot.defaultVolumePercent == 100, "default volume changed");
+  require(bot.playbackRetryAttempts == 2, "default retry attempts changed");
+  require(
+    bot.playbackRetryInitialDelay == std::chrono::milliseconds{1000},
+    "default retry delay changed");
+
+  auto legacy = loadConfig(botJson(R"("channel_id": 555)"));
+  require(legacy.has_value(), legacy ? "" : legacy.error());
+  require(
+    legacy->bot().commandChannelIds == std::vector<uint64_t>{555},
+    "legacy channel_id was not loaded");
+}
+
+void testBotFieldBounds()
+{
+  struct Bound
+  {
+    std::string_view field;
+    int below;
+    int above;
+    std::string_view range;
+  };
+  constexpr Bound bounds[] = {
+    {"idle_timeout_minutes", 0, 1441, "between 1 and 1440"},
+    {"gateway_reconnect_timeout_seconds", 29, 3601, "between 30 and 3600"},
+    {"default_volume_percent", -1, 201, "between 0 and 200"},
+    {"playback_retry_attempts", -1, 6, "between 0 and 5"},
+    {"playback_retry_initial_delay_ms", 99, 10001, "between 100 and 10000"},
+  };
+  for (const auto& bound : bounds)
+  {
+    for (const int value : {bound.below, bound.above})
+    {
+      requireErrorContains(
+        configJson(kResolverSection, std::format(R"("{}": {})", bound.field, value)),
+        std::format("Field bot.{} must be {}", bound.field, bound.range));
+    }
+  }
+  requireErrorContains(
+    configJson(kResolverSection, R"("default_volume_percent": "80")"),
+    "Field bot.default_volume_percent must be an integer");
+  requireErrorContains(
+    configJson(kResolverSection, R"("log_level": "warning")"),
+    "Field bot.log_level must be one of: debug, info, warn, error");
+}
+
+void testInvalidChannelIds()
+{
+  requireErrorContains(
+    botJson(R"("command_channel_ids": [123, -1])"),
+    "Field bot.command_channel_ids must hold positive integer channel IDs");
+  requireErrorContains(
+    botJson(R"("command_channel_ids": ["123", "456"])"),
+    "Field bot.command_channel_ids must hold positive integer channel IDs");
+  requireErrorContains(
+    botJson(R"("command_channel_ids": {"music": "123"})"),
+    "Field bot.command_channel_ids must hold positive integer channel IDs");
+  requireErrorContains(
+    botJson(R"("command_channel_ids": 123)"),
+    "Field bot.command_channel_ids must be an array or object of channel IDs");
+  requireErrorContains(
+    botJson(R"("channel_id": "123")"),
+    "Field bot.channel_id must hold positive integer channel IDs");
+  requireErrorContains(
+    botJson(R"("command_channel_ids": [123], "response_channel_id": -1)"),
+    "Field bot.response_channel_id must hold positive integer channel IDs");
+  requireErrorContains(
+    botJson(R"("command_channel_ids": [123], "response_channel_id": {"replies": "456"})"),
+    "Field bot.response_channel_id must hold positive integer channel IDs");
+  requireErrorContains(
+    botJson(R"("command_channel_ids": [123], "response_channel_id": {"a": 456, "b": 789})"),
+    "Field bot.response_channel_id must be one channel ID or a one-entry labeled object");
+  for (const auto* unset : {"null", "0", "{}"})
+  {
+    auto result = loadConfig(
+      botJson(std::format(R"("command_channel_ids": [123], "response_channel_id": {})", unset)));
+    require(result.has_value(), result ? "" : result.error());
+    require(result->bot().responseChannelId == 0, "unset response channel should load as 0");
+  }
+}
+
+void testExampleConfigLoads()
+{
+  // Resolver paths in the example are placeholders; loading checks only that they are absolute.
+  auto result = config::ConfigManager::loadFromFile(MUSIC_BOT_EXAMPLE_CONFIG);
+  require(result.has_value(), result ? "" : result.error());
+  require(
+    result->bot().commandChannelIds
+      == std::vector<uint64_t>{123456789012345678, 987654321098765432},
+    "example labeled command channel IDs were not loaded");
+  require(
+    result->bot().responseChannelId == 123456789012345678,
+    "example labeled response channel ID was not loaded");
+}
+
 void testInvalidResolverConfig()
 {
+  // An empty token never reaches Discord READY, so it must fail at load time instead.
+  requireErrorContains(
+    R"({"bot":{"token":"","command_channel_ids":[123]}})", "Missing required field: bot.token");
   requireErrorContains(
     R"({"bot":{"token":"test-token","command_channel_ids":[123]}})",
     "Missing required section: youtube_resolver");
@@ -240,6 +366,10 @@ int main()
     testOpusConfiguration();
     testPrefetchCanBeDisabled();
     testInvalidResolverConfig();
+    testDeployedBotConfigShape();
+    testBotFieldBounds();
+    testInvalidChannelIds();
+    testExampleConfigLoads();
   }
   catch (const std::exception& ex)
   {

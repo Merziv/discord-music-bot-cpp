@@ -167,7 +167,9 @@ void testFullRingWaitsAndWakesOnPopOrStop()
 
   auto waitForSpace = std::async(std::launch::async, [&] { ring.waitForSpace(stopping); });
   REQUIRE(waitForSpace.wait_for(50ms) == std::future_status::timeout);
-  REQUIRE(ring.pop() == 1);
+  int out = 0;
+  REQUIRE(ring.pop(out));
+  REQUIRE(out == 1);
   REQUIRE(waitForSpace.wait_for(1s) == std::future_status::ready);
   waitForSpace.get();
   REQUIRE(!ring.full());
@@ -182,7 +184,7 @@ void testFullRingWaitsAndWakesOnPopOrStop()
   REQUIRE(waitForStop.wait_for(1s) == std::future_status::ready);
   waitForStop.get();
 
-  int out = 99;
+  out = 99;
   REQUIRE(ring.pop(out));
   REQUIRE(out == 2);
   REQUIRE(ring.pop(out));
@@ -340,6 +342,69 @@ void testBrokenLiveStreamStopsAfterBoundedRefreshes()
   REQUIRE(refreshCalls.load(std::memory_order_acquire) == 3);
   REQUIRE(elapsed >= 3s);
   REQUIRE(!streamer.playedAudio());
+  REQUIRE(!streamer.completedNaturally());
+}
+
+void testHealthyLiveStreamRefreshesWithoutBackoff()
+{
+  using namespace std::chrono_literals;
+
+  std::atomic<size_t> refreshCalls{0};
+  std::atomic<size_t> sentFrames{0};
+  std::promise<std::chrono::steady_clock::time_point> fifthRefreshPromise;
+  auto fifthRefresh = fifthRefreshPromise.get_future();
+  auto decode = [](
+                  const MediaStreamInput&,
+                  const std::stop_token& stopToken,
+                  const std::function<bool(std::span<const int16_t>)>& onSamples)
+    -> std::expected<void, std::string> {
+    const std::vector<int16_t> frame(static_cast<size_t>(audio::TOTAL_SAMPLES), 100);
+    for (size_t index = 0; index < 2; ++index)
+    {
+      if (stopToken.stop_requested() || !onSamples(frame))
+      {
+        return {};
+      }
+    }
+    return {};
+  };
+  auto refreshStream = [&](const std::stop_token&) -> std::expected<MediaStreamInput, std::string> {
+    if (refreshCalls.fetch_add(1, std::memory_order_acq_rel) + 1 == 5)
+    {
+      fifthRefreshPromise.set_value(std::chrono::steady_clock::now());
+    }
+    return makeStreamInput();
+  };
+
+  // Each decode yields 2 frames, so 20 sent frames take far more than the 3 allowed empty refreshes.
+  constexpr size_t TARGET_SENT_FRAMES = 20;
+  auto controller = makeController();
+  controller.shouldStop = [&] {
+    return sentFrames.load(std::memory_order_acquire) >= TARGET_SENT_FRAMES;
+  };
+  controller.trySendAudioOpus = [&](const uint8_t*, size_t) {
+    sentFrames.fetch_add(1, std::memory_order_acq_rel);
+    return true;
+  };
+
+  audio::AudioStreamer streamer(
+    makeStreamInput(),
+    "healthy live stream fixture",
+    true,
+    std::move(refreshStream),
+    std::move(controller),
+    std::move(decode));
+
+  const auto startedAt = std::chrono::steady_clock::now();
+  auto playback = std::async(std::launch::async, [&] { streamer.start(); });
+  REQUIRE(playback.wait_for(5s) == std::future_status::ready);
+  playback.get();
+
+  REQUIRE(refreshCalls.load(std::memory_order_acquire) >= 5);
+  REQUIRE(fifthRefresh.wait_for(0s) == std::future_status::ready);
+  REQUIRE(fifthRefresh.get() - startedAt < 500ms);
+  REQUIRE(sentFrames.load(std::memory_order_acquire) >= TARGET_SENT_FRAMES);
+  REQUIRE(streamer.playedAudio());
   REQUIRE(!streamer.completedNaturally());
 }
 
@@ -608,6 +673,7 @@ int main()
   testFramePacerUsesDeadlinesAndCapsCatchUp();
   testInitialVolumeAppliesToFirstFrameWithoutBurst();
   testBrokenLiveStreamStopsAfterBoundedRefreshes();
+  testHealthyLiveStreamRefreshesWithoutBackoff();
   testPauseResumeAndEarlyStartupStopJoinProducer();
   testVoiceUnavailableTracksSendFailureOnly();
   return 0;

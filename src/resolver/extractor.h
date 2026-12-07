@@ -26,6 +26,10 @@ struct PlaylistInfo
   bool partial{false};
 };
 
+// Part of an Authentication error message when YouTube asks for a bot check (captcha,
+// "confirm you're not a bot") rather than a plain sign-in.
+inline constexpr std::string_view BOT_VERIFICATION_REQUIRED = "bot verification required";
+
 enum class ExtractorErrorCategory : std::uint8_t
 {
   Cancelled,
@@ -47,6 +51,15 @@ struct ExtractorError
   {
     return category == ExtractorErrorCategory::Network
            || category == ExtractorErrorCategory::RateLimited;
+  }
+
+  // Trying the next search candidate cannot fix these.
+  [[nodiscard]] bool terminal() const noexcept
+  {
+    return category == ExtractorErrorCategory::Cancelled
+           || category == ExtractorErrorCategory::RateLimited
+           || category == ExtractorErrorCategory::Authentication
+           || category == ExtractorErrorCategory::InvalidInput;
   }
 };
 

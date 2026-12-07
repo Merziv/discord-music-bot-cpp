@@ -48,7 +48,6 @@ class MusicQueueManager
 {
 public:
   using FrontChangeCallback = std::function<void(const QueueFrontSnapshot&)>;
-  using EnqueueCallback = std::function<void(const QueueItem&)>;
   using RemovalCallback = std::function<void(const std::vector<std::uint64_t>&)>;
   using RepeatPreparationCallback = std::function<void(const QueueItem&)>;
   using BeforeClaimCallback = std::function<void(const QueueItem&)>;
@@ -68,8 +67,6 @@ private:
   mutable std::recursive_mutex _frontPublicationMutex;
   mutable std::mutex _frontChangeCallbackMutex;
   FrontChangeCallback _frontChangeCallback;
-  mutable std::mutex _enqueueCallbackMutex;
-  EnqueueCallback _enqueueCallback;
   mutable std::mutex _removalCallbackMutex;
   RemovalCallback _removalCallback;
   std::condition_variable_any _cv;
@@ -129,24 +126,6 @@ private:
     if (callback)
     {
       callback(snapshot);
-    }
-  }
-
-  void dispatchEnqueued(const QueueItem& item) noexcept
-  {
-    EnqueueCallback callback;
-    {
-      std::lock_guard lock(_enqueueCallbackMutex);
-      callback = _enqueueCallback;
-    }
-    if (callback)
-    {
-      try
-      {
-        callback(item);
-      }
-      catch (...)
-      {}
     }
   }
 
@@ -237,50 +216,32 @@ public:
       _disconnected.store(false, std::memory_order_release);
       _shouldStopCurrent.store(false, std::memory_order_release);
       _isPaused.store(false, std::memory_order_release);
-      _volumePercent.store(
-        _defaultVolumePercent.load(std::memory_order_acquire), std::memory_order_release);
-      _repeatMode.store(RepeatMode::Off, std::memory_order_release);
     }
     _cv.notify_all();
     _pauseCv.notify_all();
+  }
+
+  // Called when the bot leaves voice, not on join, so settings chosen while joining survive.
+  void resetPlaybackSettings() noexcept
+  {
+    _volumePercent.store(
+      _defaultVolumePercent.load(std::memory_order_acquire), std::memory_order_release);
+    _repeatMode.store(RepeatMode::Off, std::memory_order_release);
   }
 
   void enqueue(QueueItem item)
   {
     std::lock_guard publicationLock(_frontPublicationMutex);
     QueueFrontSnapshot snapshot;
-    QueueItem insertedItem;
     {
       std::unique_lock lock(_mutex);
       const auto now = std::chrono::steady_clock::now();
       prepareForInsertionLocked(item, now);
-      insertedItem = item;
       _queue.push_back(std::move(item));
       _lastActivity = now;
       snapshot = advanceAndSnapshotFrontLocked();
     }
-    dispatchEnqueued(insertedItem);
     dispatchAndPublishFrontChange(snapshot);
-  }
-
-  [[nodiscard]] std::optional<QueueItem> dequeue()
-  {
-    std::lock_guard publicationLock(_frontPublicationMutex);
-    QueueFrontSnapshot snapshot;
-    std::optional<QueueItem> item;
-    {
-      std::unique_lock lock(_mutex);
-      if (_queue.empty())
-      {
-        return std::nullopt;
-      }
-      item.emplace(std::move(_queue.front()));
-      _queue.pop_front();
-      _lastActivity = std::chrono::steady_clock::now();
-      snapshot = advanceAndSnapshotFrontLocked();
-    }
-    dispatchAndPublishFrontChange(snapshot);
-    return item;
   }
 
   [[nodiscard]] std::optional<QueueItem>
@@ -304,33 +265,8 @@ public:
       _lastActivity = now;
       snapshot = advanceAndSnapshotFrontLocked();
     }
-    dispatchEnqueued(insertedItem);
     dispatchAndPublishFrontChange(snapshot);
     return insertedItem;
-  }
-
-  [[nodiscard]] std::optional<QueueItem> waitForItem(std::chrono::milliseconds timeout)
-  {
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
-    for (;;)
-    {
-      const auto now = std::chrono::steady_clock::now();
-      const auto remaining =
-        now < deadline ? std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
-                       : std::chrono::milliseconds::zero();
-      if (!waitForClaimableItem(remaining))
-      {
-        return std::nullopt;
-      }
-      if (auto item = claimFront())
-      {
-        return item;
-      }
-      if (std::chrono::steady_clock::now() >= deadline)
-      {
-        return std::nullopt;
-      }
-    }
   }
 
   [[nodiscard]] bool waitForClaimableItem(std::chrono::milliseconds timeout)
@@ -374,12 +310,6 @@ public:
     return item;
   }
 
-  [[nodiscard]] bool hasItems() const
-  {
-    std::shared_lock lock(_mutex);
-    return !_queue.empty();
-  }
-
   [[nodiscard]] size_t size() const
   {
     std::shared_lock lock(_mutex);
@@ -404,21 +334,26 @@ public:
     dispatchFrontChangeBeforeRemoval(snapshot, removedItemIds);
   }
 
+  void stopAndClear()
+  {
+    requestSkip();
+    clear();
+    setRepeatMode(RepeatMode::Off);
+    setPaused(false);
+  }
+
   void enqueueAtFront(QueueItem item)
   {
     std::lock_guard publicationLock(_frontPublicationMutex);
     QueueFrontSnapshot snapshot;
-    QueueItem insertedItem;
     {
       std::unique_lock lock(_mutex);
       const auto now = std::chrono::steady_clock::now();
       prepareForInsertionLocked(item, now);
-      insertedItem = item;
       _queue.push_front(std::move(item));
       _lastActivity = now;
       snapshot = advanceAndSnapshotFrontLocked();
     }
-    dispatchEnqueued(insertedItem);
     dispatchAndPublishFrontChange(snapshot);
   }
 
@@ -469,7 +404,6 @@ public:
         {}
       }
     }
-    dispatchEnqueued(insertedItem);
     dispatchAndPublishFrontChange(snapshot);
     return insertedItem;
   }
@@ -483,23 +417,16 @@ public:
 
     std::lock_guard publicationLock(_frontPublicationMutex);
     QueueFrontSnapshot snapshot;
-    std::vector<QueueItem> insertedItems;
     {
       std::unique_lock lock(_mutex);
       const auto now = std::chrono::steady_clock::now();
-      insertedItems.reserve(items.size());
       for (auto& item : items)
       {
         prepareForInsertionLocked(item, now);
-        insertedItems.push_back(item);
         _queue.push_back(std::move(item));
       }
       _lastActivity = now;
       snapshot = advanceAndSnapshotFrontLocked();
-    }
-    for (const auto& item : insertedItems)
-    {
-      dispatchEnqueued(item);
     }
     dispatchAndPublishFrontChange(snapshot);
   }
@@ -513,15 +440,12 @@ public:
 
     std::lock_guard publicationLock(_frontPublicationMutex);
     QueueFrontSnapshot snapshot;
-    std::vector<QueueItem> insertedItems;
     {
       std::unique_lock lock(_mutex);
       const auto now = std::chrono::steady_clock::now();
-      insertedItems.reserve(items.size());
       for (auto& item : items)
       {
         prepareForInsertionLocked(item, now);
-        insertedItems.push_back(item);
       }
       for (auto it = items.rbegin(); it != items.rend(); ++it)  // NOLINT(modernize-loop-convert)
       {
@@ -529,10 +453,6 @@ public:
       }
       _lastActivity = now;
       snapshot = advanceAndSnapshotFrontLocked();
-    }
-    for (const auto& item : insertedItems)
-    {
-      dispatchEnqueued(item);
     }
     dispatchAndPublishFrontChange(snapshot);
   }
@@ -703,13 +623,6 @@ public:
       callbackToPublish(snapshot);
       markFrontChangePublished(snapshot.revision);
     }
-  }
-
-  void setEnqueueCallback(EnqueueCallback callback)
-  {
-    std::lock_guard publicationLock(_frontPublicationMutex);
-    std::lock_guard lock(_enqueueCallbackMutex);
-    _enqueueCallback = std::move(callback);
   }
 
   void setRemovalCallback(RemovalCallback callback)

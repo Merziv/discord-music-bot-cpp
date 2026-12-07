@@ -336,6 +336,70 @@ void incrementFixtureCallCount(const char* cacheRootEnv)
     writeAll(STDERR_FILENO, "ERROR: Sign in to confirm you're not a bot\n");
     return 1;
   }
+  if (target.contains("WARNED_429_QUERY"))
+  {
+    incrementFixtureCallCount(std::getenv("XDG_CACHE_HOME"));
+    writeAll(
+      STDERR_FILENO,
+      "WARNING: [youtube] AAAAAAAAAAA: Unable to download API page: HTTP Error 429: Too Many "
+      "Requests\n"
+      "ERROR: [youtube] AAAAAAAAAAA: Failed to extract any player response; please report this "
+      "issue on https://github.com/yt-dlp/yt-dlp/issues\n");
+    return 1;
+  }
+  if (target.contains("HYPHEN_RATE_QUERY"))
+  {
+    incrementFixtureCallCount(std::getenv("XDG_CACHE_HOME"));
+    writeAll(
+      STDERR_FILENO,
+      "ERROR: [youtube] AAAAAAAAAAA: This content isn't available, try again later. The current "
+      "session has been rate-limited by YouTube for up to an hour.\n");
+    return 1;
+  }
+  if (target == "ytsearch1:AGE_RESTRICTED_FALLBACK" || target.contains("AGEBLOCK001"))
+  {
+    incrementFixtureCallCount(std::getenv("XDG_CACHE_HOME"));
+    writeAll(
+      STDERR_FILENO,
+      "WARNING: [youtube] HTTP Error 429: Too Many Requests. Retrying (1/3)...\n"
+      "ERROR: [youtube] AGEBLOCK001: Sign in to confirm your age. This video may be "
+      "inappropriate for some users. Use --cookies-from-browser or --cookies for the "
+      "authentication.\n");
+    return 1;
+  }
+  if (target == "ytsearch10:AGE_RESTRICTED_FALLBACK")
+  {
+    incrementFixtureCallCount(std::getenv("XDG_CACHE_HOME"));
+    writeAll(STDOUT_FILENO, R"({"entries":[{"id":"AGEBLOCK001"},{"id":"vpy9X4PtAPg"}]})");
+    writeAll(STDOUT_FILENO, "\n");
+    return 0;
+  }
+  if (target == "ytsearch1:COUNTRY_BLOCKED_FALLBACK" || target.contains("GEOBLOCK001"))
+  {
+    writeAll(
+      STDERR_FILENO,
+      "WARNING: [youtube] HTTP Error 429: Too Many Requests. Retrying (1/3)...\n"
+      "ERROR: [youtube] GEOBLOCK001: The uploader has not made this video available in your "
+      "country\n");
+    return 1;
+  }
+  if (target == "ytsearch10:COUNTRY_BLOCKED_FALLBACK")
+  {
+    writeAll(STDOUT_FILENO, R"({"entries":[{"id":"GEOBLOCK001"},{"id":"vpy9X4PtAPg"}]})");
+    writeAll(STDOUT_FILENO, "\n");
+    return 0;
+  }
+  if (target == "ytsearch1:LAST_ERROR_QUERY")
+  {
+    writeAll(STDERR_FILENO, "ERROR: Requested format is not available\n");
+    return 1;
+  }
+  if (target == "ytsearch10:LAST_ERROR_QUERY")
+  {
+    writeAll(STDOUT_FILENO, R"({"entries":[{"id":"FORMATERR01"},{"id":"PRIVATEVID1"}]})");
+    writeAll(STDOUT_FILENO, "\n");
+    return 0;
+  }
   if (target == "ytsearch1:CANDIDATE_AUTH_FALLBACK")
   {
     incrementFixtureCallCount(std::getenv("XDG_CACHE_HOME"));
@@ -351,12 +415,41 @@ void incrementFixtureCallCount(const char* cacheRootEnv)
     writeAll(STDOUT_FILENO, "\n");
     return 0;
   }
+  if (target.contains("SEARCH_TIMEOUT"))
+  {
+    writeAll(
+      STDERR_FILENO,
+      std::format(
+        "ERROR: [youtube:search] query \"{}\" page 1: Unable to download API page: The read "
+        "operation timed out\n",
+        target.substr(target.find(':') + 1)));
+    return 1;
+  }
   if (target.starts_with("ytsearch"))
   {
     writeAll(
       STDOUT_FILENO,
       R"({"entries":[{"id":"AAAAAAAAAAA"},{"id":"AAAAAAAAAAA"},{"url":"BBBBBBBBBBB"},{"id":"bad"}]})");
     writeAll(STDOUT_FILENO, "\n");
+    return 0;
+  }
+  if (
+    target.contains("PL_REPEAT") || target.contains("PL_PARTIAL")
+    || target.contains("PL_MALFORMED"))
+  {
+    writeAll(STDOUT_FILENO, "{\"id\":\"AAAAAAAAAAA\"}\n{\"id\":\"BBBBBBBBBBB\"}\n");
+    if (target.contains("PL_REPEAT"))
+    {
+      writeAll(STDOUT_FILENO, "{\"id\":\"AAAAAAAAAAA\"}\n");
+    }
+    if (target.contains("PL_MALFORMED"))
+    {
+      writeAll(STDOUT_FILENO, "not json\n");
+    }
+    return target.contains("PL_PARTIAL") ? 1 : 0;
+  }
+  if (target.contains("PL_EMPTY"))
+  {
     return 0;
   }
   if (target.contains("playlist?list="))
@@ -387,6 +480,97 @@ void incrementFixtureCallCount(const char* cacheRootEnv)
   if (target.contains("FORMATERR01"))
   {
     writeAll(STDERR_FILENO, "ERROR: Requested format is not available\n");
+    return 1;
+  }
+  if (target.contains("POTOKEN4031"))
+  {
+    writeAll(
+      STDERR_FILENO,
+      "WARNING: [youtube] POTOKEN4031: Some web client https formats require a PO Token. They "
+      "will be skipped as they may yield HTTP Error 403.\n"
+      "ERROR: [youtube] POTOKEN4031: Failed to extract any player response; please report this "
+      "issue on https://github.com/yt-dlp/yt-dlp/issues\n");
+    return 1;
+  }
+  if (target.contains("SIGNALLED01") || target.contains("TRACEBACK01"))
+  {
+    writeAll(
+      STDERR_FILENO,
+      "WARNING: [youtube] Some formats will be skipped as they may yield HTTP Error 403.\n");
+    if (target.contains("SIGNALLED01"))
+    {
+      (void)std::raise(SIGKILL);
+    }
+    writeAll(STDERR_FILENO, "Traceback (most recent call last):\nMemoryError\n");
+    return 1;
+  }
+  if (target.contains("FORMAT42901"))
+  {
+    writeAll(
+      STDERR_FILENO,
+      "WARNING: [youtube] FORMAT42901: Unable to download API page: HTTP Error 429: Too Many "
+      "Requests\n"
+      "ERROR: [youtube] FORMAT42901: Requested format is not available\n");
+    return 1;
+  }
+  if (target.contains("IPBLOCKED01"))
+  {
+    writeAll(
+      STDERR_FILENO,
+      "ERROR: [youtube] IPBLOCKED01: All player responses are invalid. Your IP is likely being "
+      "blocked by Youtube\n");
+    return 1;
+  }
+  if (target.contains("LATE429WARN"))
+  {
+    writeAll(
+      STDERR_FILENO,
+      "WARNING: [youtube] LATE429WARN: Unable to download API page: The read operation timed "
+      "out\n"
+      "WARNING: [youtube] LATE429WARN: Unable to download API page: HTTP Error 429: Too Many "
+      "Requests\n"
+      "ERROR: [youtube] LATE429WARN: Failed to extract any player response\n");
+    return 1;
+  }
+  if (target.contains("ONTHISAPP01"))
+  {
+    writeAll(
+      STDERR_FILENO,
+      "ERROR: [youtube] ONTHISAPP01: The following content is not available on this app.\n");
+    return 1;
+  }
+  if (target.contains("MIXEDWARN01"))
+  {
+    writeAll(
+      STDERR_FILENO,
+      "WARNING: [youtube] Some formats will be skipped as they may yield HTTP Error 403.\n"
+      "WARNING: [youtube] MIXEDWARN01: Unable to download API page: The read operation timed "
+      "out\n"
+      "ERROR: [youtube] MIXEDWARN01: Failed to extract any player response\n");
+    return 1;
+  }
+  if (target.contains("CAPTCHAVID1"))
+  {
+    writeAll(
+      STDERR_FILENO,
+      "ERROR: [youtube] CAPTCHAVID1: Video unavailable. YouTube is requiring a captcha challenge "
+      "before playback\n");
+    return 1;
+  }
+  if (target.contains("MEMBERSONL1"))
+  {
+    writeAll(
+      STDERR_FILENO,
+      "ERROR: [youtube] MEMBERSONL1: Join this channel to get access to members-only content "
+      "like this video, and other exclusive perks.\n");
+    return 1;
+  }
+  if (target.contains("PRIVATEVID1"))
+  {
+    writeAll(
+      STDERR_FILENO,
+      "ERROR: [youtube] PRIVATEVID1: Private video. Sign in if you've been granted access to "
+      "this video. Use --cookies-from-browser or --cookies for the authentication.\n");
     return 1;
   }
   if (target.contains("BADHEADER01"))
@@ -463,7 +647,8 @@ public:
 void configureResolver(
   const std::filesystem::path& directory,
   int playbackRetryAttempts = 2,
-  int playbackRetryInitialDelayMs = 1000)
+  int playbackRetryInitialDelayMs = 1000,
+  int resolveTimeoutSeconds = 3)
 {
   const std::filesystem::path configPath = directory / "config.json";
   std::ofstream configFile(configPath);
@@ -479,7 +664,7 @@ void configureResolver(
         "yt_dlp_path":"{}",
         "deno_path":"{}",
         "cache_path":"{}",
-        "resolve_timeout_seconds":3,
+        "resolve_timeout_seconds":{},
         "playlist_timeout_seconds":10
       }}
     }})",
@@ -487,7 +672,8 @@ void configureResolver(
     playbackRetryInitialDelayMs,
     executablePath(),
     executablePath(),
-    (directory / "cache").string());
+    (directory / "cache").string(),
+    resolveTimeoutSeconds);
   configFile.close();
   auto manager = config::ConfigManager::loadFromFile(configPath.string());
   REQUIRE(manager.has_value());
@@ -747,6 +933,36 @@ void testResolverProcessPriorityAndSerialization(const std::filesystem::path& di
   REQUIRE(readFile(eventPath) == "speculative\nplayback\ncommand\n");
 }
 
+void testPlaylistLoadSkipsResolverLease(const std::filesystem::path& restoreDirectory)
+{
+  using namespace std::chrono_literals;
+
+  // A long resolve timeout keeps the lease held on a loaded box; cancellation ends it early.
+  TemporaryDirectory testDir;
+  configureResolver(testDir.path(), 2, 1000, 15);
+  std::filesystem::create_directories(testDir.path() / "cache");
+  const auto eventPath = testDir.path() / "cache" / "resolver-lease-events";
+
+  std::atomic<bool> abortAll{false};
+  const auto cancel = [&] { return abortAll.load(std::memory_order_acquire); };
+  auto speculative = std::async(std::launch::async, [&] {
+    return searchCandidateUrls(
+      "resolver-lease-speculative", cancel, 1, ExtractorRequestPriority::Speculative);
+  });
+  const bool leaseHeld = waitUntil([&] { return readFile(eventPath) == "speculative\n"; }, 10s);
+
+  auto playlist = extractPlaylistInfo("https://www.youtube.com/playlist?list=PL_REPEAT", cancel);
+  // The speculative fixture holds the lease until cancelled or timed out.
+  const bool finishedWhileLeaseHeld = speculative.wait_for(0s) == std::future_status::timeout;
+  abortAll.store(true, std::memory_order_release);
+  (void)speculative.get();
+
+  REQUIRE(leaseHeld);
+  REQUIRE(finishedWhileLeaseHeld);
+  REQUIRE(playlist.has_value() && playlist->has_value());
+  configureResolver(restoreDirectory);
+}
+
 void testRuntimeValidationAndVideoParsing()
 {
   REQUIRE(::setenv("RESOLVER_INHERITED_SENTINEL", "must-not-leak", 1) == 0);
@@ -798,6 +1014,7 @@ void testSearchErrorsAndHeaderValidation()
     extractStreamInfo("https://www.youtube.com/watch?v=LEAKERROR01", [] { return false; });
   REQUIRE(!redacted.has_value());
   REQUIRE(redacted.error().category == ExtractorErrorCategory::Authentication);
+  REQUIRE(!redacted.error().message.contains(BOT_VERIFICATION_REQUIRED));
   REQUIRE(!redacted.error().message.contains("https://"));
   REQUIRE(!redacted.error().message.contains("token"));
   REQUIRE(!redacted.error().message.contains("Cookie"));
@@ -987,6 +1204,7 @@ void testResolvePreparedTrackStopsFallbackOnRateLimitAndAuth(
     resolvePreparedTrack({2, "AUTH_BLOCK_QUERY"}, TrackResolutionPriority::Foreground, neverCancel);
   REQUIRE(!authBlocked.has_value());
   REQUIRE(authBlocked.error().category == ExtractorErrorCategory::Authentication);
+  REQUIRE(authBlocked.error().message.contains(BOT_VERIFICATION_REQUIRED));
   REQUIRE(readFile(counterPath) == "1\n");
 
   std::filesystem::remove(counterPath, ignored);
@@ -997,6 +1215,138 @@ void testResolvePreparedTrackStopsFallbackOnRateLimitAndAuth(
   REQUIRE(readFile(counterPath) == "3\n");
 
   configureResolver(restoreDirectory);
+}
+
+void testRateLimitedTextAndAgeRestrictedTopHitClassification(
+  const std::filesystem::path& restoreDirectory)
+{
+  TemporaryDirectory testDir;
+  configureResolver(testDir.path(), 1, 100);
+  const auto cacheRoot = testDir.path() / "cache";
+  std::filesystem::create_directories(cacheRoot);
+  const auto counterPath = cacheRoot / "call-count";
+  const auto neverCancel = [] { return false; };
+  std::error_code ignored;
+
+  // yt-dlp's "rate-limited ... try again later" must stop the candidate fallback like HTTP 429.
+  std::filesystem::remove(counterPath, ignored);
+  auto rateLimited = resolvePreparedTrack(
+    {4, "HYPHEN_RATE_QUERY"}, TrackResolutionPriority::Foreground, neverCancel);
+  REQUIRE(!rateLimited.has_value());
+  REQUIRE(rateLimited.error().category == ExtractorErrorCategory::RateLimited);
+  REQUIRE(readFile(counterPath) == "2\n");
+
+  // A generic final ERROR must not hide the per-client 429s yt-dlp printed as WARNINGs.
+  std::filesystem::remove(counterPath, ignored);
+  auto warnedRateLimit = resolvePreparedTrack(
+    {6, "WARNED_429_QUERY"}, TrackResolutionPriority::Foreground, neverCancel);
+  REQUIRE(!warnedRateLimit.has_value());
+  REQUIRE(warnedRateLimit.error().category == ExtractorErrorCategory::RateLimited);
+  REQUIRE(readFile(counterPath) == "2\n");
+
+  // An age-restricted top hit is per-video, so the next candidate must still play. The
+  // earlier 429 WARNING line must not decide the category either.
+  std::filesystem::remove(counterPath, ignored);
+  auto ageRestricted = resolvePreparedTrack(
+    {5, "AGE_RESTRICTED_FALLBACK"}, TrackResolutionPriority::Foreground, neverCancel);
+  REQUIRE(ageRestricted.has_value());
+  REQUIRE(ageRestricted->info.webpageUrl == "https://www.youtube.com/watch?v=vpy9X4PtAPg");
+
+  // Same for a country-blocked top hit: only a generic final ERROR may defer to WARNING lines.
+  auto countryBlocked = resolvePreparedTrack(
+    {7, "COUNTRY_BLOCKED_FALLBACK"}, TrackResolutionPriority::Foreground, neverCancel);
+  REQUIRE(countryBlocked.has_value());
+  REQUIRE(countryBlocked->info.webpageUrl == "https://www.youtube.com/watch?v=vpy9X4PtAPg");
+  auto geoBlocked = extractStreamInfo("https://www.youtube.com/watch?v=GEOBLOCK001", neverCancel);
+  REQUIRE(!geoBlocked.has_value());
+  REQUIRE(geoBlocked.error().category == ExtractorErrorCategory::Unavailable);
+
+  // A non-transient WARNING (PO-token 403 hint) must not turn a generic failure into a login block.
+  auto poTokenWarning =
+    extractStreamInfo("https://www.youtube.com/watch?v=POTOKEN4031", neverCancel);
+  REQUIRE(!poTokenWarning.has_value());
+  REQUIRE(poTokenWarning.error().category == ExtractorErrorCategory::Internal);
+
+  configureResolver(restoreDirectory);
+}
+
+void testPlaylistOutputEdgeCasesAndPrivateVideo()
+{
+  const auto neverCancel = [] { return false; };
+  const auto playlist = [&](std::string_view id) {
+    return extractPlaylistInfo(
+      std::format("https://www.youtube.com/playlist?list={}", id), neverCancel);
+  };
+
+  auto repeated = playlist("PL_REPEAT");
+  REQUIRE(repeated.has_value() && repeated->has_value());
+  const auto& urls = (*repeated)->videoUrls;
+  REQUIRE(urls.size() == 3);
+  REQUIRE(urls[0] == "https://www.youtube.com/watch?v=AAAAAAAAAAA");
+  REQUIRE(urls[1] == "https://www.youtube.com/watch?v=BBBBBBBBBBB");
+  REQUIRE(urls[2] == urls[0]);
+  REQUIRE(!(*repeated)->partial);
+
+  auto empty = playlist("PL_EMPTY");
+  REQUIRE(!empty.has_value());
+  REQUIRE(empty.error().category == ExtractorErrorCategory::Unavailable);
+
+  auto partial = playlist("PL_PARTIAL");
+  REQUIRE(partial.has_value() && partial->has_value());
+  REQUIRE((*partial)->videoUrls.size() == 2);
+  REQUIRE((*partial)->partial);
+
+  auto malformed = playlist("PL_MALFORMED");
+  REQUIRE(!malformed.has_value());
+  REQUIRE(malformed.error().category == ExtractorErrorCategory::Internal);
+
+  // yt-dlp appends "Sign in"/"--cookies" hints to private videos; that is not a login block.
+  auto privateVideo = extractStreamInfo("https://www.youtube.com/watch?v=PRIVATEVID1", neverCancel);
+  REQUIRE(!privateVideo.has_value());
+  REQUIRE(privateVideo.error().category == ExtractorErrorCategory::Unavailable);
+}
+
+void testStderrClassificationEdgeCases()
+{
+  const auto neverCancel = [] { return false; };
+  const auto failureOf = [&](std::string_view videoId) {
+    auto result =
+      extractStreamInfo(std::format("https://www.youtube.com/watch?v={}", videoId), neverCancel);
+    REQUIRE(!result.has_value());
+    return result.error();
+  };
+
+  // No final ERROR line: a PO-token 403 WARNING must not turn a crash into a login block.
+  const auto signalled = failureOf("SIGNALLED01");
+  REQUIRE(signalled.category == ExtractorErrorCategory::Internal);
+  REQUIRE(signalled.message.contains("signal"));
+  REQUIRE(failureOf("TRACEBACK01").category == ExtractorErrorCategory::Internal);
+
+  // A missing format after per-client 429s is a rate limit, not a reason to try more candidates.
+  REQUIRE(failureOf("FORMAT42901").category == ExtractorErrorCategory::RateLimited);
+  // The first transient WARNING decides a generic failure, skipping the PO-token 403 hint.
+  REQUIRE(failureOf("MIXEDWARN01").category == ExtractorErrorCategory::Network);
+
+  const auto captcha = failureOf("CAPTCHAVID1");
+  REQUIRE(captcha.category == ExtractorErrorCategory::Authentication);
+  REQUIRE(captcha.message.contains(BOT_VERIFICATION_REQUIRED));
+  REQUIRE(failureOf("MEMBERSONL1").category == ExtractorErrorCategory::Unavailable);
+  REQUIRE(failureOf("IPBLOCKED01").category == ExtractorErrorCategory::RateLimited);
+  // A later 429 WARNING outranks an earlier timeout WARNING.
+  REQUIRE(failureOf("LATE429WARN").category == ExtractorErrorCategory::RateLimited);
+  REQUIRE(failureOf("ONTHISAPP01").category == ExtractorErrorCategory::Internal);
+
+  // The user's search text is echoed in yt-dlp's error and must not decide the category.
+  auto search = searchCandidateUrls(R"(captcha" page 1: not a bot SEARCH_TIMEOUT)", neverCancel, 3);
+  REQUIRE(!search.has_value());
+  REQUIRE(search.error().category == ExtractorErrorCategory::Network);
+  REQUIRE(!search.error().message.contains(BOT_VERIFICATION_REQUIRED));
+
+  // A later Unavailable candidate must not hide an earlier non-permanent failure.
+  auto mixed =
+    resolvePreparedTrack({8, "LAST_ERROR_QUERY"}, TrackResolutionPriority::Foreground, neverCancel);
+  REQUIRE(!mixed.has_value());
+  REQUIRE(mixed.error().category == ExtractorErrorCategory::NoPlayableStream);
 }
 
 }  // namespace
@@ -1018,6 +1368,7 @@ int main(int argc, char** argv)
   testProcessZeroGraceLargeOutputCapturesAll();
   testProcessLingeringPipeDoesNotReturnSilentSuccess();
   testResolverProcessPriorityAndSerialization(temporaryDirectory.path());
+  testPlaylistLoadSkipsResolverLease(temporaryDirectory.path());
   testRuntimeValidationAndVideoParsing();
   testSearchErrorsAndHeaderValidation();
   testPlaylistSentinelAndNonPlaylist();
@@ -1027,5 +1378,8 @@ int main(int argc, char** argv)
   testBareElevenCharWordsSearchAndNonYouTubePlaylistIgnored();
   testRequestedFormatUnavailableClassifiesAsNoPlayableStream();
   testResolvePreparedTrackStopsFallbackOnRateLimitAndAuth(temporaryDirectory.path());
+  testRateLimitedTextAndAgeRestrictedTopHitClassification(temporaryDirectory.path());
+  testPlaylistOutputEdgeCasesAndPrivateVideo();
+  testStderrClassificationEdgeCases();
   return 0;
 }

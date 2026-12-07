@@ -58,21 +58,6 @@ public:
     return true;
   }
 
-  [[nodiscard]] bool push(T&& item) noexcept
-  {
-    const size_t head = _head.load(std::memory_order_relaxed);
-    const size_t next = (head + 1) & (Capacity - 1);
-
-    if (next == _tail.load(std::memory_order_acquire))
-    {
-      return false;
-    }
-
-    _buffer[head] = std::move(item);
-    _head.store(next, std::memory_order_release);
-    return true;
-  }
-
   [[nodiscard]] bool pop(T& out) noexcept
   {
     const size_t tail = _tail.load(std::memory_order_relaxed);
@@ -86,16 +71,6 @@ public:
     _tail.store((tail + 1) & (Capacity - 1), std::memory_order_release);
     signalSpaceChanged();
     return true;
-  }
-
-  [[nodiscard]] std::optional<T> pop() noexcept
-  {
-    T item{};
-    if (!pop(item))
-    {
-      return std::nullopt;
-    }
-    return item;
   }
 
   [[nodiscard]] size_t size() const noexcept

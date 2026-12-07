@@ -29,23 +29,14 @@ namespace {
 }
 
 [[nodiscard]] std::optional<CandidatePlaybackOutcome>
-  outcomeForResolutionFailure(ExtractorErrorCategory category) noexcept
+  outcomeForResolutionFailure(const ExtractorError& error) noexcept
 {
-  switch (category)
+  if (!error.terminal())
   {
-    case ExtractorErrorCategory::Cancelled:
-      return CandidatePlaybackOutcome::Stopped;
-    case ExtractorErrorCategory::RateLimited:
-    case ExtractorErrorCategory::Authentication:
-    case ExtractorErrorCategory::InvalidInput:
-      return CandidatePlaybackOutcome::Failed;
-    case ExtractorErrorCategory::Network:
-    case ExtractorErrorCategory::Unavailable:
-    case ExtractorErrorCategory::NoPlayableStream:
-    case ExtractorErrorCategory::Internal:
-      return std::nullopt;
+    return std::nullopt;
   }
-  return std::nullopt;
+  return error.category == ExtractorErrorCategory::Cancelled ? CandidatePlaybackOutcome::Stopped
+                                                             : CandidatePlaybackOutcome::Failed;
 }
 
 }  // namespace
@@ -102,7 +93,7 @@ PreparedCandidateRunResult runPreparedCandidates(
     {
       return stopped();
     }
-    if (auto failureOutcome = outcomeForResolutionFailure(refreshed.error().category))
+    if (auto failureOutcome = outcomeForResolutionFailure(refreshed.error()))
     {
       return emptyResult(*failureOutcome);
     }
@@ -154,7 +145,7 @@ PreparedCandidateRunResult runPreparedCandidates(
       {
         return stopped();
       }
-      if (auto failureOutcome = outcomeForResolutionFailure(resolved.error().category))
+      if (auto failureOutcome = outcomeForResolutionFailure(resolved.error()))
       {
         return emptyResult(*failureOutcome);
       }

@@ -24,9 +24,11 @@
 #include <format>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -46,6 +48,11 @@ std::unique_ptr<VoiceSessionManager> voiceManager;
 std::chrono::steady_clock::time_point botStartTime;
 std::atomic<std::uint64_t> activeResponseChannel{0};
 std::atomic<bool> initialReadyReceived{false};
+
+// guild -> user -> voice channel. Filled from event copies: DPP writes its guild cache unlocked.
+std::mutex voiceChannelsMutex;
+std::unordered_map<dpp::snowflake, std::unordered_map<dpp::snowflake, dpp::snowflake>>
+  userVoiceChannels;
 
 [[nodiscard]] inline const config::BotConfig& botConfig()
 {
@@ -68,6 +75,60 @@ std::atomic<bool> initialReadyReceived{false};
 [[nodiscard]] inline dpp::snowflake responseChannel()
 {
   return dpp::snowflake(activeResponseChannel.load(std::memory_order_acquire));
+}
+
+void reply(const std::string& content, dpp::snowflake channel = responseChannel())
+{
+  bot->message_create(dpp::message().set_channel_id(channel).set_content(content));
+}
+
+void rememberVoiceState(const dpp::voicestate& state)
+{
+  std::lock_guard lock(voiceChannelsMutex);
+  auto& members = userVoiceChannels[state.guild_id];
+  if (state.channel_id.empty())
+  {
+    members.erase(state.user_id);
+  }
+  else
+  {
+    members[state.user_id] = state.channel_id;
+  }
+}
+
+[[nodiscard]] dpp::snowflake userVoiceChannel(dpp::snowflake guildId, dpp::snowflake userId)
+{
+  std::lock_guard lock(voiceChannelsMutex);
+  const auto guild = userVoiceChannels.find(guildId);
+  if (guild == userVoiceChannels.end())
+  {
+    return {};
+  }
+  const auto member = guild->second.find(userId);
+  return member == guild->second.end() ? dpp::snowflake() : member->second;
+}
+
+// Guild whose commands last used the shared queue and settings.
+std::atomic<std::uint64_t> servedGuildId{0};
+
+// The bot serves one server at a time. A server taking over the idle bot starts with an empty
+// queue and default settings; the same server keeps what it set, e.g. while its join is pending.
+void takeOverForGuild(dpp::snowflake guildId)
+{
+  const auto guild = static_cast<std::uint64_t>(std::as_const(guildId));
+  if (servedGuildId.exchange(guild) != guild)
+  {
+    musicQueue.clear();
+    musicQueue.resetPlaybackSettings();
+  }
+}
+
+constexpr auto BUSY_ELSEWHERE_MESSAGE = "❌ I'm busy in another server right now.";
+
+[[nodiscard]] bool busyInOtherGuild(dpp::snowflake guildId)
+{
+  const auto busyGuild = voiceManager ? voiceManager->busyGuildId() : dpp::snowflake(0);
+  return busyGuild != dpp::snowflake(0) && busyGuild != guildId;
 }
 
 [[nodiscard]] std::string_view repeatModeName(RepeatMode mode)
@@ -93,35 +154,24 @@ void handlePlayCommand(
   auto sanitized = sanitizeQuery(rawQuery, botConfig().commandPrefix);
   if (!sanitized)
   {
-    bot->message_create(
-      dpp::message().set_channel_id(responseChannel()).set_content(sanitized.error()));
+    reply(sanitized.error());
     return;
   }
   std::string query = std::move(*sanitized);
 
   logging::info("Command stage: play_received");
 
-  auto* guild = dpp::find_guild(msg.guild_id);
-  if (guild == nullptr)
+  const dpp::snowflake channelId = userVoiceChannel(msg.guild_id, msg.author.id);
+  if (channelId.empty())
   {
-    logging::error("Guild not found");
+    reply("❌ You must be in a voice channel to use this command");
     return;
   }
 
-  auto it = guild->voice_members.find(msg.author.id);
-  if (it == guild->voice_members.end())
-  {
-    bot->message_create(
-      dpp::message()
-        .set_channel_id(responseChannel())
-        .set_content("❌ You must be in a voice channel to use this command"));
-    return;
-  }
-
-  const auto channelId = it->second.channel_id;
   const dpp::snowflake requesterId = msg.author.id;
   const dpp::snowflake guildId = msg.guild_id;
   const dpp::snowflake responseChannelId = responseChannelFor(msg.channel_id);
+  const dpp::snowflake commandChannelId = msg.channel_id;
 
   const bool accepted =
     playRequestWorker
@@ -131,6 +181,7 @@ void handlePlayCommand(
        guildId,
        channelId,
        responseChannelId,
+       commandChannelId,
        commandReceivedAt,
        addToFront](const std::stop_token& stopToken, uint64_t generation) mutable {
         auto cancelled = [&] {
@@ -149,66 +200,9 @@ void handlePlayCommand(
           logging::warn("Failed to load playlist '{}': {}", query, playlistResult.error().message);
           if (bot && !shutdownRequested.load(std::memory_order_acquire))
           {
-            bot->message_create(
-              dpp::message()
-                .set_channel_id(responseChannelId)
-                .set_content(
-                  "❌ Failed to load playlist. It may be unavailable or temporarily unreachable."));
-          }
-          return;
-        }
-
-        if (*playlistResult)
-        {
-          auto& playlist = **playlistResult;
-          std::vector<QueueItem> items;
-          items.reserve(playlist.videoUrls.size());
-          for (const auto& url : playlist.videoUrls)
-          {
-            items.push_back(
-              QueueItem{
-                .query = url,
-                .requesterId = requesterId,
-                .guildId = guildId,
-                .channelId = channelId,
-                .responseChannelId = responseChannelId,
-                .commandReceivedAt = commandReceivedAt,
-              });
-          }
-
-          const size_t count = items.size();
-          const std::string title = playlist.playlistTitle;
-          const bool partial = playlist.partial;
-          const bool committed = playRequestWorker->commit(generation, [&] {
-            if (shutdownRequested.load(std::memory_order_acquire))
-            {
-              return;
-            }
-            if (addToFront)
-            {
-              musicQueue.enqueueBatchAtFront(std::move(items));
-            }
-            else
-            {
-              musicQueue.enqueueBatch(std::move(items));
-            }
-            if (voiceManager)
-            {
-              voiceManager->connectVoiceIfNeeded(guildId, channelId);
-            }
-          });
-          if (committed && bot && !shutdownRequested.load(std::memory_order_acquire))
-          {
-            bot->message_create(
-              dpp::message()
-                .set_channel_id(responseChannelId)
-                .set_content(
-                  std::format(
-                    "📝 Added {} tracks from '{}' to {}{}",
-                    count,
-                    title,
-                    addToFront ? "front of queue" : "queue",
-                    partial ? " (partial playlist)" : "")));
+            reply(
+              "❌ Failed to load playlist. It may be unavailable or temporarily unreachable.",
+              responseChannelId);
           }
           return;
         }
@@ -218,51 +212,98 @@ void handlePlayCommand(
           return;
         }
 
-        QueueItem item{
-          .query = std::move(query),
-          .requesterId = requesterId,
-          .guildId = guildId,
-          .channelId = channelId,
-          .responseChannelId = responseChannelId,
-          .commandReceivedAt = commandReceivedAt,
+        // A single track takes the same path as a playlist of one.
+        auto& playlist = *playlistResult;
+        std::vector<QueueItem> items;
+        auto addItem = [&](std::string itemQuery) {
+          items.push_back(
+            QueueItem{
+              .query = std::move(itemQuery),
+              .requesterId = requesterId,
+              .guildId = guildId,
+              .channelId = channelId,
+              .responseChannelId = responseChannelId,
+              .commandReceivedAt = commandReceivedAt,
+            });
         };
+        if (playlist)
+        {
+          items.reserve(playlist->videoUrls.size());
+          std::ranges::for_each(playlist->videoUrls, addItem);
+        }
+        else
+        {
+          addItem(std::move(query));
+        }
+
+        const size_t count = items.size();
         size_t queuePosition = 0;
+        bool busyElsewhere = false;
         const bool committed = playRequestWorker->commit(generation, [&] {
           if (shutdownRequested.load(std::memory_order_acquire))
           {
             return;
           }
+          // Another server's play may have committed while this one was resolving.
+          busyElsewhere = busyInOtherGuild(guildId);
+          if (busyElsewhere)
+          {
+            return;
+          }
+          takeOverForGuild(guildId);
+          activeResponseChannel.store(
+            static_cast<uint64_t>(std::as_const(responseChannelId)), std::memory_order_release);
           if (addToFront)
           {
-            musicQueue.enqueueAtFront(std::move(item));
+            musicQueue.enqueueBatchAtFront(std::move(items));
           }
           else
           {
-            musicQueue.enqueue(std::move(item));
+            musicQueue.enqueueBatch(std::move(items));
           }
           queuePosition = musicQueue.size();
+          logging::info(
+            "Queue stage: items={} enqueued command_to_enqueue_ms={}",
+            count,
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+              std::chrono::steady_clock::now() - commandReceivedAt)
+              .count());
           if (voiceManager)
           {
             voiceManager->connectVoiceIfNeeded(guildId, channelId);
           }
         });
-        if (committed && bot && !shutdownRequested.load(std::memory_order_acquire))
+        if (!committed || !bot || shutdownRequested.load(std::memory_order_acquire))
         {
-          bot->message_create(
-            dpp::message()
-              .set_channel_id(responseChannelId)
-              .set_content(
-                addToFront ? "📝 Added to front of queue"
-                           : std::format("📝 Added to queue (position {})", queuePosition)));
+          return;
+        }
+        if (busyElsewhere)
+        {
+          reply(BUSY_ELSEWHERE_MESSAGE, commandChannelId);
+        }
+        else if (playlist)
+        {
+          reply(
+            std::format(
+              "📝 Added {} tracks from '{}' to {}{}",
+              count,
+              playlist->playlistTitle,
+              addToFront ? "front of queue" : "queue",
+              playlist->partial ? " (partial playlist)" : ""),
+            responseChannelId);
+        }
+        else
+        {
+          reply(
+            addToFront ? "📝 Added to front of queue"
+                       : std::format("📝 Added to queue (position {})", queuePosition),
+            responseChannelId);
         }
       });
 
   if (!accepted && !shutdownRequested.load(std::memory_order_acquire))
   {
-    bot->message_create(
-      dpp::message()
-        .set_channel_id(responseChannelId)
-        .set_content("❌ Too many pending play requests; try again shortly"));
+    reply("❌ Too many pending play requests; try again shortly", responseChannelId);
   }
 }
 
@@ -270,13 +311,11 @@ void handleSkipCommand(const dpp::message_create_t& /*event*/)
 {
   if (!voiceManager || !voiceManager->requestSkipIfPlaying())
   {
-    bot->message_create(
-      dpp::message().set_channel_id(responseChannel()).set_content("❌ Nothing is playing"));
+    reply("❌ Nothing is playing");
     return;
   }
 
-  bot->message_create(
-    dpp::message().set_channel_id(responseChannel()).set_content("⏭️ Skipping..."));
+  reply("⏭️ Skipping...");
 }
 
 void handleQueueCommand(const dpp::message_create_t& /*event*/, std::string_view args)
@@ -284,8 +323,7 @@ void handleQueueCommand(const dpp::message_create_t& /*event*/, std::string_view
   const size_t queueSize = musicQueue.size();
   if (queueSize == 0 && !musicQueue.isPlaying())
   {
-    bot->message_create(
-      dpp::message().set_channel_id(responseChannel()).set_content("📭 Queue is empty"));
+    reply("📭 Queue is empty");
     return;
   }
 
@@ -295,8 +333,7 @@ void handleQueueCommand(const dpp::message_create_t& /*event*/, std::string_view
     const auto parsedPage = parsePositivePosition(args);
     if (!parsedPage)
     {
-      bot->message_create(
-        dpp::message().set_channel_id(responseChannel()).set_content("❌ Invalid page number"));
+      reply("❌ Invalid page number");
       return;
     }
     page = *parsedPage;
@@ -307,10 +344,7 @@ void handleQueueCommand(const dpp::message_create_t& /*event*/, std::string_view
 
   if (items.empty() && page > 1)
   {
-    bot->message_create(
-      dpp::message()
-        .set_channel_id(responseChannel())
-        .set_content(std::format("❌ Page {} doesn't exist (max: {})", page, totalPages)));
+    reply(std::format("❌ Page {} doesn't exist (max: {})", page, totalPages));
     return;
   }
 
@@ -345,7 +379,7 @@ void handleQueueCommand(const dpp::message_create_t& /*event*/, std::string_view
       botConfig().commandPrefix);
   }
 
-  bot->message_create(dpp::message().set_channel_id(responseChannel()).set_content(content));
+  reply(content);
 }
 
 void handleStopCommand(const dpp::message_create_t& /*event*/)
@@ -358,111 +392,83 @@ void handleStopCommand(const dpp::message_create_t& /*event*/)
   {
     voiceManager->clearPendingConnection();
   }
-  musicQueue.requestSkip();
-  musicQueue.clear();
-  musicQueue.setRepeatMode(RepeatMode::Off);
-  musicQueue.setPaused(false);
+  musicQueue.stopAndClear();
 
-  bot->message_create(
-    dpp::message()
-      .set_channel_id(responseChannel())
-      .set_content("⏹️ Stopped playback and cleared queue"));
+  reply("⏹️ Stopped playback and cleared queue");
 }
 
 void handlePauseCommand(const dpp::message_create_t& /*event*/)
 {
   if (!musicQueue.isPlaying())
   {
-    bot->message_create(
-      dpp::message().set_channel_id(responseChannel()).set_content("❌ Nothing is playing"));
+    reply("❌ Nothing is playing");
     return;
   }
 
   if (musicQueue.isPaused())
   {
-    bot->message_create(
-      dpp::message().set_channel_id(responseChannel()).set_content("⏸️ Already paused"));
+    reply("⏸️ Already paused");
     return;
   }
 
   musicQueue.setPaused(true);
-  bot->message_create(dpp::message().set_channel_id(responseChannel()).set_content("⏸️ Paused"));
+  reply("⏸️ Paused");
 }
 
 void handleResumeCommand(const dpp::message_create_t& /*event*/)
 {
   if (!musicQueue.isPlaying())
   {
-    bot->message_create(
-      dpp::message().set_channel_id(responseChannel()).set_content("❌ Nothing is playing"));
+    reply("❌ Nothing is playing");
     return;
   }
 
   if (!musicQueue.isPaused())
   {
-    bot->message_create(
-      dpp::message().set_channel_id(responseChannel()).set_content("▶️ Not paused"));
+    reply("▶️ Not paused");
     return;
   }
 
   musicQueue.setPaused(false);
-  bot->message_create(dpp::message().set_channel_id(responseChannel()).set_content("▶️ Resumed"));
+  reply("▶️ Resumed");
 }
 
 void handleVolumeCommand(const dpp::message_create_t& /*event*/, std::string_view args)
 {
   if (args.empty())
   {
-    bot->message_create(
-      dpp::message()
-        .set_channel_id(responseChannel())
-        .set_content(std::format("🔊 Volume: {}%", musicQueue.volumePercent())));
+    reply(std::format("🔊 Volume: {}%", musicQueue.volumePercent()));
     return;
   }
 
   const auto percent = parseVolumePercentArg(args);
   if (!percent)
   {
-    bot->message_create(
-      dpp::message()
-        .set_channel_id(responseChannel())
-        .set_content(std::format("Usage: `{}volume <0-200>`", botConfig().commandPrefix)));
+    reply(std::format("Usage: `{}volume <0-200>`", botConfig().commandPrefix));
     return;
   }
 
   musicQueue.setVolumePercent(*percent);
-  bot->message_create(
-    dpp::message()
-      .set_channel_id(responseChannel())
-      .set_content(std::format("🔊 Volume set to {}%", *percent)));
+  reply(std::format("🔊 Volume set to {}%", *percent));
 }
 
 void handleRepeatCommand(const dpp::message_create_t& /*event*/, std::string_view args)
 {
   if (args.empty())
   {
-    bot->message_create(
-      dpp::message()
-        .set_channel_id(responseChannel())
-        .set_content(std::format("🔁 Repeat: {}", repeatModeName(musicQueue.repeatMode()))));
+    reply(std::format("🔁 Repeat: {}", repeatModeName(musicQueue.repeatMode())));
     return;
   }
 
   const auto mode = parseRepeatModeArg(args);
   if (!mode)
   {
-    bot->message_create(
-      dpp::message()
-        .set_channel_id(responseChannel())
-        .set_content(std::format("Usage: `{}repeat <off|one|all>`", botConfig().commandPrefix)));
+    reply(std::format("Usage: `{}repeat <off|one|all>`", botConfig().commandPrefix));
     return;
   }
 
   musicQueue.setRepeatMode(*mode);
-  bot->message_create(
-    dpp::message()
-      .set_channel_id(responseChannel())
-      .set_content(std::format("🔁 Repeat set to {}", repeatModeName(*mode))));
+  reply(std::format("🔁 Repeat set to {}", repeatModeName(*mode)));
 }
 
 void handleClearCommand(const dpp::message_create_t& /*event*/)
@@ -476,15 +482,11 @@ void handleClearCommand(const dpp::message_create_t& /*event*/)
 
   if (cleared == 0)
   {
-    bot->message_create(
-      dpp::message().set_channel_id(responseChannel()).set_content("📭 Queue was already empty"));
+    reply("📭 Queue was already empty");
   }
   else
   {
-    bot->message_create(
-      dpp::message()
-        .set_channel_id(responseChannel())
-        .set_content(std::format("🗑️ Cleared {} items from queue", cleared)));
+    reply(std::format("🗑️ Cleared {} items from queue", cleared));
   }
 }
 
@@ -499,18 +501,12 @@ void handleShuffleCommand(const dpp::message_create_t& /*event*/)
 
   if (queueSize < 2)
   {
-    bot->message_create(
-      dpp::message()
-        .set_channel_id(responseChannel())
-        .set_content("❌ Need at least 2 items in queue to shuffle"));
+    reply("❌ Need at least 2 items in queue to shuffle");
     return;
   }
 
   musicQueue.shuffle();
-  bot->message_create(
-    dpp::message()
-      .set_channel_id(responseChannel())
-      .set_content(std::format("🔀 Shuffled {} items in queue", queueSize)));
+  reply(std::format("🔀 Shuffled {} items in queue", queueSize));
 }
 
 void handleUptimeCommand(const dpp::message_create_t& /*event*/)
@@ -532,29 +528,25 @@ void handleUptimeCommand(const dpp::message_create_t& /*event*/)
     }
   }
 
-  bot->message_create(dpp::message().set_channel_id(responseChannel()).set_content(content));
+  reply(content);
 }
 
 void handleRemoveCommand(const dpp::message_create_t& /*event*/, std::string_view args)
 {
   if (args.empty())
   {
-    bot->message_create(
-      dpp::message()
-        .set_channel_id(responseChannel())
-        .set_content(
-          std::format(
-            "Usage: `{}remove <position>` or `{}remove <start> <end>` for range",
-            botConfig().commandPrefix,
-            botConfig().commandPrefix)));
+    reply(
+      std::format(
+        "Usage: `{}remove <position>` or `{}remove <start> <end>` for range",
+        botConfig().commandPrefix,
+        botConfig().commandPrefix));
     return;
   }
 
   const auto parsed = parseRemoveArgs(args);
   if (!parsed)
   {
-    bot->message_create(
-      dpp::message().set_channel_id(responseChannel()).set_content("❌ Invalid position or range"));
+    reply("❌ Invalid position or range");
     return;
   }
 
@@ -563,36 +555,24 @@ void handleRemoveCommand(const dpp::message_create_t& /*event*/, std::string_vie
     const size_t removed = musicQueue.removeRange(parsed->startPos, *parsed->endPos);
     if (removed == 0)
     {
-      bot->message_create(
-        dpp::message()
-          .set_channel_id(responseChannel())
-          .set_content("❌ Invalid range or queue is empty"));
+      reply("❌ Invalid range or queue is empty");
     }
     else
     {
-      bot->message_create(
-        dpp::message()
-          .set_channel_id(responseChannel())
-          .set_content(
-            std::format(
-              "🗑️ Removed {} items (positions {}-{})", removed, parsed->startPos, *parsed->endPos)));
+      reply(
+        std::format(
+          "🗑️ Removed {} items (positions {}-{})", removed, parsed->startPos, *parsed->endPos));
     }
   }
   else
   {
     if (musicQueue.remove(parsed->startPos))
     {
-      bot->message_create(
-        dpp::message()
-          .set_channel_id(responseChannel())
-          .set_content(std::format("🗑️ Removed item at position {}", parsed->startPos)));
+      reply(std::format("🗑️ Removed item at position {}", parsed->startPos));
     }
     else
     {
-      bot->message_create(
-        dpp::message()
-          .set_channel_id(responseChannel())
-          .set_content("❌ Invalid position or queue is empty"));
+      reply("❌ Invalid position or queue is empty");
     }
   }
 }
@@ -601,35 +581,25 @@ void handleMoveCommand(const dpp::message_create_t& /*event*/, std::string_view 
 {
   if (args.empty())
   {
-    bot->message_create(
-      dpp::message()
-        .set_channel_id(responseChannel())
-        .set_content(std::format("Usage: `{}move <from> <to>`", botConfig().commandPrefix)));
+    reply(std::format("Usage: `{}move <from> <to>`", botConfig().commandPrefix));
     return;
   }
 
   const auto parsed = parseMoveArgs(args);
   if (!parsed)
   {
-    bot->message_create(
-      dpp::message().set_channel_id(responseChannel()).set_content("❌ Invalid positions"));
+    reply("❌ Invalid positions");
     return;
   }
 
   const auto [fromPos, toPos] = *parsed;
   if (musicQueue.move(fromPos, toPos))
   {
-    bot->message_create(
-      dpp::message()
-        .set_channel_id(responseChannel())
-        .set_content(std::format("↕️ Moved item from position {} to {}", fromPos, toPos)));
+    reply(std::format("↕️ Moved item from position {} to {}", fromPos, toPos));
   }
   else
   {
-    bot->message_create(
-      dpp::message()
-        .set_channel_id(responseChannel())
-        .set_content("❌ Invalid positions or queue is empty"));
+    reply("❌ Invalid positions or queue is empty");
   }
 }
 
@@ -647,31 +617,22 @@ void handleNowPlayingCommand(const dpp::message_create_t& /*event*/)
 
   if (snapshot.title.empty())
   {
-    bot->message_create(
-      dpp::message()
-        .set_channel_id(responseChannel())
-        .set_content("📭 Nothing is playing or queued"));
+    reply("📭 Nothing is playing or queued");
     return;
   }
 
   if (snapshot.playing)
   {
-    bot->message_create(
-      dpp::message()
-        .set_channel_id(responseChannel())
-        .set_content(
-          std::format(
-            "🎧 Now playing: '{}' • elapsed: {} • repeat: {}",
-            snapshot.title,
-            formatDuration(snapshot.elapsed),
-            repeatModeName(musicQueue.repeatMode()))));
+    reply(
+      std::format(
+        "🎧 Now playing: '{}' • elapsed: {} • repeat: {}",
+        snapshot.title,
+        formatDuration(snapshot.elapsed),
+        repeatModeName(musicQueue.repeatMode())));
   }
   else
   {
-    bot->message_create(
-      dpp::message()
-        .set_channel_id(responseChannel())
-        .set_content(std::format("🎧 Next: '{}'", snapshot.title)));
+    reply(std::format("🎧 Next: '{}'", snapshot.title));
   }
 }
 
@@ -718,9 +679,6 @@ int main(int argc, char* argv[])
     std::make_unique<VoiceSessionManager>(musicQueue, shutdownRequested, activeResponseChannel);
   voiceManager->attachCoordinator(resolutionCoordinator.get());
 
-  musicQueue.setEnqueueCallback([manager = voiceManager.get()](const QueueItem& item) {
-    manager->handleQueueItemEnqueued(item);
-  });
   musicQueue.setRemovalCallback(
     [manager = voiceManager.get()](const std::vector<std::uint64_t>& itemIds) {
       manager->handleQueueItemsRemoved(itemIds);
@@ -833,22 +791,33 @@ int main(int argc, char* argv[])
     }
 
     const dpp::snowflake respChannel = responseChannelFor(msg.channel_id);
-    activeResponseChannel.store(
-      static_cast<uint64_t>(std::as_const(respChannel)), std::memory_order_release);
-
-    musicQueue.updateActivity();
-
     const auto parsed = splitCommandMessage(msg.content);
     const std::string_view cmd = parsed.command;
     const std::string_view args = parsed.args;
 
+    // A matched command also claims the shared queue and reply channel, unless another
+    // server holds them; unknown commands are left alone.
     auto isCmd = [&](std::initializer_list<std::string_view> names) {
       if (!cmd.starts_with(prefix))
       {
         return false;
       }
       const std::string_view cmdName = cmd.substr(prefix.size());
-      return std::ranges::any_of(names, [&](std::string_view name) { return cmdName == name; });
+      if (!std::ranges::any_of(names, [&](std::string_view name) { return cmdName == name; }))
+      {
+        return false;
+      }
+      if (busyInOtherGuild(msg.guild_id))
+      {
+        // The configured response channel may belong to the busy server.
+        reply(BUSY_ELSEWHERE_MESSAGE, msg.channel_id);
+        return false;
+      }
+      takeOverForGuild(msg.guild_id);
+      activeResponseChannel.store(
+        static_cast<uint64_t>(std::as_const(respChannel)), std::memory_order_release);
+      musicQueue.updateActivity();
+      return true;
     };
 
     if (isCmd({"play", "p"}))
@@ -913,6 +882,17 @@ int main(int argc, char* argv[])
     }
   });
 
+  bot->on_guild_create([](const dpp::guild_create_t& event) {
+    // event.created is a copy taken on DPP's socket thread, so reading it here is race-free.
+    std::unordered_map<dpp::snowflake, dpp::snowflake> members;
+    for (const auto& [userId, state] : event.created.voice_members)
+    {
+      members[userId] = state.channel_id;
+    }
+    std::lock_guard lock(voiceChannelsMutex);
+    userVoiceChannels[event.created.id] = std::move(members);
+  });
+
   bot->on_voice_ready([](const dpp::voice_ready_t& event) {
     if (shutdownRequested.load(std::memory_order_acquire))
     {
@@ -929,6 +909,7 @@ int main(int argc, char* argv[])
     {
       return;
     }
+    rememberVoiceState(event.state);
     if (voiceManager)
     {
       voiceManager->handleVoiceStateUpdate(event);
@@ -951,6 +932,17 @@ int main(int argc, char* argv[])
     if (!initialReadyReceived.load(std::memory_order_acquire))
     {
       gatewayRecoveryActive = false;
+      // DPP only logs a rejected token or a failed gateway lookup, so without this the
+      // process would idle forever and the supervisor would never restart it.
+      const auto waited = std::chrono::steady_clock::now() - botStartTime;
+      if (waited >= botConfig().gatewayReconnectTimeout)
+      {
+        restartForGatewayStall = true;
+        logging::error(
+          "No gateway READY {}s after start; exiting so the supervisor can restart the bot",
+          std::chrono::duration_cast<std::chrono::seconds>(waited).count());
+        break;
+      }
       continue;
     }
 
@@ -1003,7 +995,6 @@ int main(int argc, char* argv[])
   // bridge. Detach without resolutionFrontMutex so an in-flight callback can
   // finish instead of forming publication -> bridge / bridge -> publication.
   musicQueue.setFrontChangeCallback({});
-  musicQueue.setEnqueueCallback({});
   musicQueue.setRemovalCallback({});
   if (resolutionCoordinator)
   {
@@ -1014,9 +1005,7 @@ int main(int argc, char* argv[])
   const auto respCh = responseChannel();
   if (respCh != dpp::snowflake(0) && bot)
   {
-    bot->message_create(
-      dpp::message().set_channel_id(respCh).set_content(
-        std::format("Time's up, gotta go. Adios! {}", botConfig().botReactionImage)));
+    reply(std::format("Time's up, gotta go. Adios! {}", botConfig().botReactionImage), respCh);
     // Give the HTTP request time to dispatch before we tear down
     std::this_thread::sleep_for(std::chrono::seconds(1));
   }

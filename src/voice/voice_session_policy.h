@@ -1,5 +1,7 @@
 #pragma once
 
+#include "resolver/extractor.h"
+
 #include <cstdint>
 #include <string_view>
 
@@ -127,6 +129,17 @@ struct PendingDisconnectState
   }
   return state.retryCount < state.maxRetries ? PendingDisconnectAction::Retry
                                              : PendingDisconnectAction::Exhausted;
+}
+
+// Rate limits and bot verification fail every lookup; other sign-in errors (members-only,
+// age-restricted) affect only that video.
+[[nodiscard]] inline bool blocksAllLookups(const ExtractorError& error)
+{
+  if (error.category == ExtractorErrorCategory::Authentication)
+  {
+    return error.message.contains(BOT_VERIFICATION_REQUIRED);
+  }
+  return error.category == ExtractorErrorCategory::RateLimited;
 }
 
 }  // namespace voice_session

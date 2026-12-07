@@ -51,6 +51,15 @@ struct PreparedTrack
   PreparedTrackSource source{PreparedTrackSource::Foreground};
 };
 
+[[nodiscard]] inline ExtractorError
+  cancelledError(std::string message = "Track resolution cancelled")
+{
+  return ExtractorError{
+    .category = ExtractorErrorCategory::Cancelled,
+    .message = std::move(message),
+  };
+}
+
 class TrackResolutionClaim
 {
 public:
@@ -115,7 +124,8 @@ public:
 
   // Returns a fresh prepared value, joining matching speculative work when
   // possible. A failed or unusable speculative result is retried once with
-  // foreground priority.
+  // foreground priority, unless it failed as Unavailable, InvalidInput, RateLimited or
+  // Authentication.
   [[nodiscard]] ResolveResult acquire(
     const TrackResolutionRequest& request, const ExtractorCancelPredicate& cancelRequested = {});
 

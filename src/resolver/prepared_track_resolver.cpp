@@ -30,33 +30,6 @@ namespace {
                                                           : ExtractorRequestPriority::Playback;
 }
 
-[[nodiscard]] ExtractorError cancelledError()
-{
-  return ExtractorError{
-    .category = ExtractorErrorCategory::Cancelled,
-    .message = "Track resolution cancelled",
-  };
-}
-
-[[nodiscard]] constexpr bool isTerminalSearchFallbackError(
-  ExtractorErrorCategory category) noexcept
-{
-  switch (category)
-  {
-    case ExtractorErrorCategory::Cancelled:
-    case ExtractorErrorCategory::RateLimited:
-    case ExtractorErrorCategory::Authentication:
-    case ExtractorErrorCategory::InvalidInput:
-      return true;
-    case ExtractorErrorCategory::Network:
-    case ExtractorErrorCategory::Unavailable:
-    case ExtractorErrorCategory::NoPlayableStream:
-    case ExtractorErrorCategory::Internal:
-      return false;
-  }
-  return false;
-}
-
 [[nodiscard]] bool waitForRetry(int retryNumber, const ExtractorCancelPredicate& cancelRequested)
 {
   constexpr auto MAX_RETRY_DELAY = std::chrono::seconds(10);
@@ -231,7 +204,7 @@ std::expected<PreparedTrack, ExtractorError> resolvePreparedTrack(
         info.error().category == ExtractorErrorCategory::Cancelled ? info.error()
                                                                    : cancelledError());
     }
-    if (isTerminalSearchFallbackError(info.error().category))
+    if (info.error().terminal())
     {
       logging::warn(
         "Resolution stage: item={} priority={} direct_search_terminal_failure='{}'",
@@ -313,7 +286,11 @@ std::expected<PreparedTrack, ExtractorError> resolvePreparedTrack(
       cancelRequested);
     if (!info)
     {
-      lastError = info.error();
+      // The coordinator never retries Unavailable, so it must not hide an earlier transient error.
+      if (!lastError || lastError->category == ExtractorErrorCategory::Unavailable)
+      {
+        lastError = info.error();
+      }
       if (
         info.error().category == ExtractorErrorCategory::Cancelled
         || isCancelRequested(cancelRequested))
@@ -331,7 +308,7 @@ std::expected<PreparedTrack, ExtractorError> resolvePreparedTrack(
           info.error().category == ExtractorErrorCategory::Cancelled ? info.error()
                                                                      : cancelledError());
       }
-      if (isTerminalSearchFallbackError(info.error().category))
+      if (info.error().terminal())
       {
         logging::warn(
           "Resolution stage: item={} priority={} candidate={}/{} terminal_failure='{}'",

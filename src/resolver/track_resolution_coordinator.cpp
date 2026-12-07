@@ -6,6 +6,7 @@
 #include <condition_variable>
 #include <deque>
 #include <exception>
+#include <iterator>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
@@ -18,20 +19,22 @@ constexpr auto MINIMUM_MEDIA_LIFETIME = std::chrono::minutes(5);
 constexpr auto MAXIMUM_UNDATED_AGE = std::chrono::minutes(15);
 constexpr auto CANCELLATION_POLL_INTERVAL = std::chrono::milliseconds(5);
 
-[[nodiscard]] ExtractorError cancelledError(std::string message = "Track resolution cancelled")
-{
-  return ExtractorError{
-    .category = ExtractorErrorCategory::Cancelled,
-    .message = std::move(message),
-  };
-}
-
 [[nodiscard]] ExtractorError internalError(std::string message)
 {
   return ExtractorError{
     .category = ExtractorErrorCategory::Internal,
     .message = std::move(message),
   };
+}
+
+// A foreground retry would repeat a resolve that cannot succeed, or hit the same rate limit or
+// sign-in block again instead of letting the caller react to it.
+[[nodiscard]] bool isNotWorthRetrying(const ExtractorError& error) noexcept
+{
+  return error.category == ExtractorErrorCategory::Unavailable
+         || error.category == ExtractorErrorCategory::InvalidInput
+         || error.category == ExtractorErrorCategory::RateLimited
+         || error.category == ExtractorErrorCategory::Authentication;
 }
 
 [[nodiscard]] bool
@@ -184,62 +187,35 @@ struct TrackResolutionCoordinator::Impl : std::enable_shared_from_this<Impl>
 
   void pruneRepeatReuseLocked()
   {
-    for (auto reuse = repeatReuse.begin(); reuse != repeatReuse.end();)
-    {
-      if (!isReusable(reuse->second.track))
-      {
-        reuse = repeatReuse.erase(reuse);
-      }
-      else
-      {
-        ++reuse;
-      }
-    }
+    std::erase_if(
+      repeatReuse, [this](const auto& reuse) { return !isReusable(reuse.second.track); });
   }
 
   void pruneClaimsLocked()
   {
-    for (auto claim = claims.begin(); claim != claims.end();)
-    {
-      if (claim->second.expired())
-      {
-        claim = claims.erase(claim);
-      }
-      else
-      {
-        ++claim;
-      }
-    }
+    std::erase_if(claims, [](const auto& claim) { return claim.second.expired(); });
   }
 
   void pruneActiveJobsLocked()
   {
-    for (auto active = activeJobs.begin(); active != activeJobs.end();)
-    {
-      if (active->second.expired())
-      {
-        active = activeJobs.erase(active);
-      }
-      else
-      {
-        ++active;
-      }
-    }
+    std::erase_if(activeJobs, [](const auto& active) { return active.second.expired(); });
   }
 
   void invalidateClaimsLocked(std::optional<std::uint64_t> itemId = std::nullopt)
   {
     for (auto claim = claims.begin(); claim != claims.end();)
     {
+      // Never lock() a claim this call leaves alone: if its owner drops it meanwhile, our
+      // copy becomes the last one and ~State would re-lock this mutex from release().
+      if (itemId && claim->first != *itemId)
+      {
+        claim = claim->second.expired() ? claims.erase(claim) : std::next(claim);
+        continue;
+      }
       auto state = claim->second.lock();
       if (!state)
       {
         claim = claims.erase(claim);
-        continue;
-      }
-      if (itemId && claim->first != *itemId)
-      {
-        ++claim;
         continue;
       }
 
@@ -811,6 +787,15 @@ struct TrackResolutionCoordinator::Impl : std::enable_shared_from_this<Impl>
                                ? PreparedTrackSource::PrefetchLiveFallback
                                : PreparedTrackSource::PrefetchStaleFallback;
           }
+          // A finished prefetch's rate-limit or sign-in error may be minutes old; only a
+          // permanent failure skips the fresh foreground try.
+          else if (
+            job->result->error().category == ExtractorErrorCategory::Unavailable
+            || job->result->error().category == ExtractorErrorCategory::InvalidInput)
+          {
+            speculativeJob.reset();
+            return *job->result;
+          }
           else
           {
             fallbackSource = job->result->error().category == ExtractorErrorCategory::Cancelled
@@ -881,7 +866,7 @@ struct TrackResolutionCoordinator::Impl : std::enable_shared_from_this<Impl>
         || (claimState && claimState->invalidated.load(std::memory_order_acquire));
       if (
         speculativeJob == job && job->state == JobState::Finished
-        && (result || retriedSpeculativeResult))
+        && (result || retriedSpeculativeResult || isNotWorthRetrying(result.error())))
       {
         speculativeJob.reset();
       }
@@ -903,7 +888,9 @@ struct TrackResolutionCoordinator::Impl : std::enable_shared_from_this<Impl>
 
       if (!result)
       {
-        if (wasSpeculativeExecution && !retriedSpeculativeResult)
+        if (
+          wasSpeculativeExecution && !retriedSpeculativeResult
+          && !isNotWorthRetrying(result.error()))
         {
           fallbackSource = result.error().category == ExtractorErrorCategory::Cancelled
                              ? PreparedTrackSource::PrefetchCancelledFallback

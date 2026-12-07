@@ -14,6 +14,7 @@ checksum-verified yt-dlp, decodes it in-process with FFmpeg and streams it to Di
 - **Large playlists** - Load in the background, so other commands keep working
 - **Now playing** - See what's currently playing with elapsed time
 - **Auto-disconnect** - Leaves voice channel after inactivity
+- **One server at a time** - While the bot is in one server's voice channel, commands from other servers get a "busy" reply
 - **Low latency** - Joins the voice channel while the track loads and prepares the next track in advance
 
 ## Commands
@@ -81,14 +82,14 @@ chmod 600 config.json
 | `startup_message` | Message logged on startup |
 | `status_playing_game` | Discord "Playing" status |
 | `command_prefix` | Command prefix (default: `!`) |
-| `command_channel_ids` | Channel IDs where commands are accepted, as an array or a labeled object (old `channel_id` still works) |
+| `command_channel_ids` | Channel IDs where commands are accepted, as an array or a labeled object of numbers (old `channel_id` still works) |
 | `response_channel_id` | Optional channel ID (or one-entry labeled object) for bot replies; defaults to the command channel |
 | `reaction_image` | Emoji for "Now playing" messages |
-| `idle_timeout_minutes` | Disconnect after inactivity |
-| `gateway_reconnect_timeout_seconds` | How long to wait for Discord to reconnect before the bot exits |
-| `playback_retry_attempts` | Extra attempts for network or rate-limit failures (0-5) |
-| `playback_retry_initial_delay_ms` | Delay before the first retry; each next retry waits longer |
-| `default_volume_percent` | Volume when the bot joins a voice channel (0-200) |
+| `idle_timeout_minutes` | Disconnect after inactivity (1-1440; default 5) |
+| `gateway_reconnect_timeout_seconds` | How long to wait for Discord to connect or reconnect before the bot exits (30-3600; default 180) |
+| `playback_retry_attempts` | Extra attempts for network or rate-limit failures (0-5; default 2) |
+| `playback_retry_initial_delay_ms` | Delay before the first retry; each next retry waits longer (100-10000; default 1000) |
+| `default_volume_percent` | Volume when the bot joins a voice channel (0-200; default 100) |
 | `opus_bitrate` | Opus bitrate in bits per second (6000-512000; default 96000) |
 | `opus_complexity` | Opus encoder complexity (0-10; default 5) |
 | `log_level` | Logging verbosity (`debug`, `info`, `warn`, `error`; default: `info`) |
@@ -101,6 +102,8 @@ chmod 600 config.json
 | `youtube_resolver.force_ipv4` | Pass `-4` to yt-dlp to use IPv4 only (default `true`) |
 | `youtube_resolver.player_clients` | Optional comma-separated YouTube player clients for yt-dlp; empty uses yt-dlp's default |
 
+The bot refuses to start if a number, channel ID or `log_level` has the wrong type or is out of
+range, and names the field.
 The three resolver paths are required and must be absolute. In the example config, replace
 `/absolute/path/to/discord-music-bot-cpp` with the place you cloned the repository to.
 
@@ -123,7 +126,7 @@ reached, the bot queues what it has and says "(partial playlist)".
 
 ## Process Supervision
 
-The bot exits with a non-zero code if it cannot reconnect to Discord within
+The bot exits with a non-zero code if it cannot connect or reconnect to Discord within
 `gateway_reconnect_timeout_seconds`. This covers reconnect stalls that DPP cannot recover from on
 its own, so run the bot under a supervisor that restarts it.
 

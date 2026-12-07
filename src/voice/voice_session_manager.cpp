@@ -111,6 +111,13 @@ dpp::snowflake VoiceSessionManager::responseChannel() const noexcept
   return dpp::snowflake(_activeResponseChannel.load(std::memory_order_acquire));
 }
 
+dpp::snowflake VoiceSessionManager::busyGuildId() const noexcept
+{
+  const bool busy = _voiceConnected.load(std::memory_order_acquire)
+                    || _voiceConnectionPending.load(std::memory_order_acquire);
+  return dpp::snowflake(busy ? _currentGuildId.load(std::memory_order_acquire) : 0);
+}
+
 bool VoiceSessionManager::isActiveVoiceSession(std::uint64_t expectedGeneration) const noexcept
 {
   return _voiceConnected.load(std::memory_order_acquire)
@@ -180,12 +187,17 @@ void VoiceSessionManager::scheduleDisconnect(
   _disconnectThreads.push_back(
     TrackedThread{
       .thread = std::jthread([this, guildId, expectedGeneration, cluster, done] {
-        // Admission and disconnect use the same lifecycle mutex. If a new
-        // attempt won the race, leave its freshly inserted DPP map entry alone.
+        // Admission and disconnect use the same lifecycle mutex. If a new attempt in
+        // this guild won the race, leave its freshly inserted DPP map entry alone.
         std::lock_guard sessionLock(_voiceSessionMutex);
+        // A newer session elsewhere must not keep the bot parked in this guild's channel.
+        const bool currentGuild = guildId == _currentGuildId.load(std::memory_order_acquire);
+        const bool joiningThisGuild =
+          _voiceConnectionPending.load(std::memory_order_acquire) && currentGuild;
         if (
-          _voiceSessionGeneration.load(std::memory_order_acquire) != expectedGeneration
-          || _voiceConnectionPending.load(std::memory_order_acquire))
+          (currentGuild
+           && _voiceSessionGeneration.load(std::memory_order_acquire) != expectedGeneration)
+          || joiningThisGuild)
         {
           done->store(true, std::memory_order_release);
           return;
@@ -301,11 +313,11 @@ void VoiceSessionManager::connectVoiceIfNeeded(
   {
     _voiceConnectionRetryCount = 0;
   }
-  _voiceConnectionPending.store(true, std::memory_order_release);
-  _voiceConnectionPendingSince = now;
-
+  // Guild first, so busyGuildId() never pairs the new pending flag with the old guild.
   _currentGuildId.store(
     static_cast<std::uint64_t>(std::as_const(guildId)), std::memory_order_release);
+  _voiceConnectionPending.store(true, std::memory_order_release);
+  _voiceConnectionPendingSince = now;
   if (cluster)
   {
     if (auto* shard = cluster->get_shard(0))
@@ -330,6 +342,14 @@ void VoiceSessionManager::connectVoiceIfNeeded(
           logging::debug("Removing stale DPP voice connection before reconnect");
         }
         shard->connect_voice(guildId, channelId, false, false, true);
+        // Without this a join Discord never completes is only noticed on the next play request.
+        cluster->start_timer(
+          [this, cluster, attempt = ++_voiceConnectionAttempt](dpp::timer timer) {
+            cluster->stop_timer(timer);
+            // Timers tick on DPP's socket thread; never block it on the session lock.
+            cluster->queue_work(0, [this, attempt] { expirePendingConnection(attempt); });
+          },
+          PENDING_VOICE_TIMEOUT.count());
       }
       catch (const std::exception& error)
       {
@@ -351,6 +371,45 @@ void VoiceSessionManager::clearPendingConnection()
   _voiceConnectionPending.store(false, std::memory_order_release);
   _voiceConnectionPendingSince = {};
   _voiceConnectionRetryCount = 0;
+}
+
+void VoiceSessionManager::expirePendingConnection(std::uint64_t attempt)
+{
+  std::uint64_t guildId = 0;
+  std::uint64_t generation = 0;
+  {
+    std::lock_guard sessionLock(_voiceSessionMutex);
+    if (
+      _shutdownRequested.load(std::memory_order_acquire)
+      || !_voiceConnectionPending.load(std::memory_order_acquire)
+      || _voiceConnectionAttempt != attempt)
+    {
+      return;
+    }
+    _voiceConnectionPending.store(false, std::memory_order_release);
+    _voiceConnectionPendingSince = {};
+    guildId = _currentGuildId.load(std::memory_order_acquire);
+    // Read under the lock so a session a newer join publishes later is never disconnected.
+    generation = _voiceSessionGeneration.load(std::memory_order_acquire);
+  }
+  logging::warn(
+    "Voice connection not ready after {}s; abandoning join", PENDING_VOICE_TIMEOUT.count());
+  // Also tells Discord to drop a half-finished join; skips itself if a new join starts.
+  scheduleDisconnect(dpp::snowflake(guildId), generation);
+  notifyJoinFailed();
+}
+
+void VoiceSessionManager::notifyJoinFailed()
+{
+  if (
+    auto* cluster = _cluster.load(std::memory_order_acquire);
+    cluster != nullptr && !_shutdownRequested.load(std::memory_order_acquire))
+  {
+    cluster->message_create(
+      dpp::message()
+        .set_channel_id(responseChannel())
+        .set_content("❌ Couldn't join the voice channel (missing permission or channel full?)"));
+  }
 }
 
 void VoiceSessionManager::reconnectQueuedFrontIfNeeded(bool retryAttempt)
@@ -429,10 +488,16 @@ void VoiceSessionManager::cleanupStaleVoice(
       logging::error(
         "Voice connection failed after {} retries; a new play request will retry",
         MAX_VOICE_CONNECTION_RETRIES);
+      notifyJoinFailed();
     }
     return;
   }
   logging::warn("Cleaning up stale voice state: {}", reason);
+  if (expectedIdentity)
+  {
+    // Discord removed the bot from voice; a gateway reset rejoins and keeps the settings.
+    _queue.resetPlaybackSettings();
+  }
 
   // Disconnect on a separate thread — disconnect_voice can re-enter
   // on_voice_ready on the same DPP thread, which would deadlock.
@@ -492,6 +557,23 @@ void VoiceSessionManager::recoverAfterGatewayReady()
   {
     case GatewayReadyRecoveryAction::InvalidateConnected:
       cleanupStaleVoice("gateway sent new READY (session was not resumable)");
+      {
+        // Let the old session put back its unstarted track before reading the queue front.
+        // As in handleVoiceReady, the session thread never takes this lock. A session
+        // published since the cleanup is newer and must keep running.
+        std::lock_guard sessionLock(_voiceSessionMutex);
+        if (!_voiceConnected.load(std::memory_order_acquire) && _voiceSessionThread.joinable())
+        {
+          _voiceSessionThread.request_stop();
+          _voiceSessionThread.join();
+        }
+      }
+      if (!_voiceConnected.load(std::memory_order_acquire) && !_queue.frontSnapshot().item)
+      {
+        // Nothing to rejoin for, so the bot has left for good.
+        _queue.resetPlaybackSettings();
+      }
+      reconnectQueuedFrontIfNeeded(false);
       break;
     case GatewayReadyRecoveryAction::RetryPending:
       logging::warn("Gateway reset interrupted voice connection; retrying queued front");
@@ -502,6 +584,7 @@ void VoiceSessionManager::recoverAfterGatewayReady()
         "Gateway reset interrupted voice connection after {} retries; a new play request will "
         "retry",
         MAX_VOICE_CONNECTION_RETRIES);
+      notifyJoinFailed();
       break;
     case GatewayReadyRecoveryAction::Ignore:
       break;
@@ -551,11 +634,18 @@ void VoiceSessionManager::handleVoiceReady(const dpp::voice_ready_t& event)
   }
 
   const auto readyGuildId = static_cast<std::uint64_t>(std::as_const(vc->server_id));
-  if (
-    !readyConnection || readyGuildId != _currentGuildId.load(std::memory_order_acquire)
-    || readyConnection->guild_id != vc->server_id || readyVoiceClient.get() != vc)
+  const bool correlated =
+    readyConnection && readyConnection->guild_id == vc->server_id && readyVoiceClient.get() == vc;
+  if (!correlated || readyGuildId != _currentGuildId.load(std::memory_order_acquire))
   {
     logging::warn("Ignoring stale or uncorrelated voice READY for guild {}", readyGuildId);
+    if (correlated)
+    {
+      // A live connection to a guild the bot no longer serves, e.g. a join !stop cancelled
+      // before another server's began. Leave it; the current guild is never this one.
+      scheduleDisconnect(
+        dpp::snowflake(readyGuildId), _voiceSessionGeneration.load(std::memory_order_acquire));
+    }
     return;
   }
 
@@ -604,7 +694,11 @@ void VoiceSessionManager::handleVoiceReady(const dpp::voice_ready_t& event)
   }
   if (unexpectedReady)
   {
-    logging::warn("Ignoring unexpected voice READY for inactive guild {}", readyGuildId);
+    // e.g. !stop cancelled a join that Discord still completed. No session thread exists to
+    // run the idle timeout, so leave now; the disconnect skips itself if a new join starts.
+    logging::warn("Leaving voice after unexpected READY for inactive guild {}", readyGuildId);
+    scheduleDisconnect(
+      dpp::snowflake(readyGuildId), _voiceSessionGeneration.load(std::memory_order_acquire));
     return;
   }
   if (continuingConnection)
@@ -677,18 +771,6 @@ void VoiceSessionManager::handleVoiceStateUpdate(const dpp::voice_state_update_t
         .sessionId = event.state.session_id,
       });
   }
-}
-
-void VoiceSessionManager::handleQueueItemEnqueued(const QueueItem& item)
-{
-  const auto commandToEnqueue = item.commandReceivedAt == std::chrono::steady_clock::time_point{}
-                                  ? std::chrono::milliseconds::zero()
-                                  : std::chrono::duration_cast<std::chrono::milliseconds>(
-                                      item.enqueuedAt - item.commandReceivedAt);
-  logging::info(
-    "Queue stage: item={} enqueued command_to_enqueue_ms={}",
-    item.itemId,
-    commandToEnqueue.count());
 }
 
 void VoiceSessionManager::handleResolutionFrontChange(const QueueFrontSnapshot& snapshot)
@@ -939,7 +1021,7 @@ VoiceSessionManager::PlaybackResult VoiceSessionManager::streamAudio(
                          : coordinator->acquire(request, cancelRequested))
       : resolvePreparedTrack(request, TrackResolutionPriority::Foreground, cancelRequested);
 
-  // waitForItem deliberately claims silently so matching preparation survives
+  // claimFront deliberately claims silently so matching preparation survives
   // until acquire. A disconnected/replaced session must not restart work that
   // its lifecycle cancellation just invalidated.
   if (
@@ -954,15 +1036,24 @@ VoiceSessionManager::PlaybackResult VoiceSessionManager::streamAudio(
   {
     logging::warn(
       "Playback stage: item={} resolution_failed='{}'", item.itemId, prepared.error().message);
+    // Every queued lookup would hit the same block, so stop instead of failing them one by one.
+    const bool blocked = !cancelRequested() && voice_session::blocksAllLookups(prepared.error());
+    if (blocked)
+    {
+      _queue.stopAndClear();
+    }
     if (
       auto* cluster = _cluster.load(std::memory_order_acquire);
-      cluster != nullptr && !cancelRequested())
+      cluster != nullptr && (blocked || !cancelRequested()))
     {
       cluster->message_create(
         dpp::message()
           .set_channel_id(item.responseChannelId)
           .set_content(
-            "❌ Failed to resolve track. It may be unavailable or temporarily unreachable."));
+            blocked
+              ? "❌ YouTube is blocking requests right now. Stopped playback and cleared the "
+                "queue; try again later."
+              : "❌ Failed to resolve track. It may be unavailable or temporarily unreachable."));
     }
     return finalizePlayback(
       cancelRequested() ? PlaybackOutcome::Stopped : PlaybackOutcome::Failed, std::nullopt);
@@ -1202,6 +1293,7 @@ VoiceSessionManager::PlaybackResult VoiceSessionManager::streamAudio(
           if (const auto invalidated = invalidateVoiceSession(sessionGeneration))
           {
             scheduleDisconnect(item.guildId, *invalidated);
+            _queue.resetPlaybackSettings();
           }
         }
         return PlaybackOutcome::Stopped;
@@ -1331,6 +1423,26 @@ void VoiceSessionManager::voiceSessionLoop(
         }
       }
 
+      if (item && item->guildId != guildId)
+      {
+        // e.g. put back by another server's ending session after this server took over.
+        logging::warn("Playback stage: item={} queued for another server; dropped", item->itemId);
+        _queue.setPlaying(false);
+        if (coordinator)
+        {
+          coordinator->invalidate(item->itemId);
+        }
+        std::lock_guard voiceLock(_voiceClientMutex);
+        if (
+          !stopToken.stop_requested() && !_shutdownRequested.load(std::memory_order_acquire)
+          && isActiveVoiceSession(sessionGeneration))
+        {
+          // Claims are silent; publish the next front as streamAudio would.
+          _queue.publishFrontChange();
+        }
+        continue;
+      }
+
       if (item)
       {
         PlaybackResult playback = streamAudio(
@@ -1446,6 +1558,7 @@ void VoiceSessionManager::voiceSessionLoop(
     // Schedule disconnect on a separate thread so this thread can exit
     // before on_voice_ready tries to join it (avoids deadlock).
     scheduleDisconnect(guildId, *invalidatedGeneration);
+    _queue.resetPlaybackSettings();
   }
   if (
     auto* cluster = _cluster.load(std::memory_order_acquire);

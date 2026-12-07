@@ -22,6 +22,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <ranges>
 #include <rapidjson/document.h>
 #include <string>
 #include <string_view>
@@ -210,14 +211,22 @@ public:
   }
   else if (
     lower.contains("http error 429") || lower.contains("http 429")
-    || lower.contains("too many requests") || lower.contains("rate limit"))
+    || lower.contains("too many requests") || lower.contains("rate limit")
+    || lower.contains("rate-limited") || lower.contains("ip is likely being blocked"))
   {
     category = ExtractorErrorCategory::RateLimited;
   }
   else if (
-    lower.contains("sign in") || lower.contains("login_required")
-    || lower.contains("confirm you're not a bot") || lower.contains("cookies")
-    || lower.contains("http error 403") || lower.contains("forbidden"))
+    lower.contains("confirm your age") || lower.contains("private video")
+    || lower.contains("members-only"))
+  {
+    // yt-dlp appends "Sign in"/"--cookies" hints to these; they are per-video, not a login block.
+    category = ExtractorErrorCategory::Unavailable;
+  }
+  else if (
+    lower.contains("sign in") || lower.contains("login_required") || lower.contains("not a bot")
+    || lower.contains("captcha") || lower.contains("cookies") || lower.contains("http error 403")
+    || lower.contains("forbidden"))
   {
     category = ExtractorErrorCategory::Authentication;
   }
@@ -237,23 +246,79 @@ public:
   {
     category = ExtractorErrorCategory::NoPlayableStream;
   }
+  else if (lower.contains("on this app"))
+  {
+    // "Not available on this app" blames the player client, not the video.
+    category = ExtractorErrorCategory::Internal;
+  }
   else if (
-    lower.contains("private video") || lower.contains("video unavailable")
-    || lower.contains("is unavailable") || lower.contains("not available")
-    || lower.contains("has been removed") || lower.contains("no videos found")
-    || lower.contains("playlist is empty"))
+    lower.contains("video unavailable") || lower.contains("is unavailable")
+    || lower.contains("not available") || lower.contains("has been removed")
+    || lower.contains("no videos found") || lower.contains("playlist is empty")
+    || lower.contains("in your country") || lower.contains("drm protected")
+    || lower.contains("live event will begin") || lower.contains("premieres in"))
   {
     category = ExtractorErrorCategory::Unavailable;
   }
   else if (
     lower.contains("unsupported url") || lower.contains("invalid url")
     || lower.contains("invalid youtube") || lower.contains("input is empty")
-    || lower.contains("input is too long") || lower.contains("input is invalid")
-    || lower.contains("could not resolve query"))
+    || lower.contains("input is too long") || lower.contains("input is invalid"))
   {
     category = ExtractorErrorCategory::InvalidInput;
   }
   return ExtractorError{.category = category, .message = std::move(message)};
+}
+
+// yt-dlp names a failed search `query "<user text>" page N: `; that text must not classify.
+[[nodiscard]] std::string_view withoutSearchQuery(std::string_view line)
+{
+  const size_t query = line.find("query \"");
+  const size_t page = line.rfind("\" page ");
+  if (query == std::string_view::npos || page == std::string_view::npos || page < query)
+  {
+    return line;
+  }
+  const size_t colon = line.find(": ", page);
+  return colon == std::string_view::npos ? line : line.substr(colon + 2);
+}
+
+// yt-dlp prints WARNING lines (often with retried HTTP errors) before the ERROR that ended
+// the run; only that last ERROR line describes the failure.
+[[nodiscard]] std::string finalErrorLine(std::string_view text)
+{
+  std::optional<std::string_view> last;
+  std::string unlabelled;
+  for (const auto part : std::views::split(text, '\n'))
+  {
+    const std::string_view line(part.begin(), part.end());
+    if (line.starts_with("ERROR:"))
+    {
+      last = withoutSearchQuery(line);
+    }
+    else if (!line.starts_with("WARNING:"))
+    {
+      unlabelled += withoutSearchQuery(line);
+      unlabelled += '\n';
+    }
+  }
+  // Without an ERROR line (e.g. a Python traceback), WARNINGs such as PO-token 403 hints are noise.
+  return last ? std::string(*last) : unlabelled;
+}
+
+template<typename Predicate>
+[[nodiscard]] std::optional<ExtractorError>
+  firstMatchingLine(std::string_view text, const Predicate& accept)
+{
+  for (const auto part : std::views::split(text, '\n'))
+  {
+    const std::string_view line(part.begin(), part.end());
+    if (auto error = classifyExtractorError(std::string(withoutSearchQuery(line))); accept(error))
+    {
+      return error;
+    }
+  }
+  return std::nullopt;
 }
 
 [[nodiscard]] ExtractorError processFailure(const ProcessRunResult& result)
@@ -269,9 +334,39 @@ public:
     case ProcessTermination::Exited:
       break;
   }
+  if (result.signalNumber != 0)
+  {
+    // A killed yt-dlp (OOM, crash) printed no final ERROR, so its WARNING lines prove nothing.
+    return ExtractorError{
+      .category = ExtractorErrorCategory::Internal,
+      .message = std::format(
+        "yt-dlp terminated by signal {} (internal resolver failure)", result.signalNumber),
+    };
+  }
 
   auto classified = classifyExtractorError(
-    result.stderrText.empty() ? std::string("yt-dlp failed") : result.stderrText);
+    result.stderrText.empty() ? std::string("yt-dlp failed") : finalErrorLine(result.stderrText));
+  const bool genericFailure =
+    classified.category == ExtractorErrorCategory::Internal
+    && classified.message.contains("Failed to extract any player response");
+  if (genericFailure || classified.category == ExtractorErrorCategory::NoPlayableStream)
+  {
+    // yt-dlp prints per-client 429s and timeouts it retried only as WARNING lines. A 429 wins,
+    // even after a missing format; other WARNINGs (PO-token 403 hints) are noise.
+    auto warned = firstMatchingLine(result.stderrText, [](const ExtractorError& line) {
+      return line.category == ExtractorErrorCategory::RateLimited;
+    });
+    if (!warned && genericFailure)
+    {
+      warned = firstMatchingLine(
+        result.stderrText, [](const ExtractorError& line) { return line.retryable(); });
+    }
+    if (warned)
+    {
+      classified = std::move(*warned);
+    }
+  }
+  const std::string lower = lowercase(classified.message);
   std::string_view summary = "internal resolver failure";
   switch (classified.category)
   {
@@ -285,7 +380,8 @@ public:
       summary = "rate limited by upstream";
       break;
     case ExtractorErrorCategory::Authentication:
-      summary = "authentication or bot verification required";
+      summary = lower.contains("not a bot") || lower.contains("captcha") ? BOT_VERIFICATION_REQUIRED
+                                                                         : "sign-in required";
       break;
     case ExtractorErrorCategory::Unavailable:
       summary = "media unavailable";
@@ -298,12 +394,6 @@ public:
       break;
     case ExtractorErrorCategory::Internal:
       break;
-  }
-  if (result.signalNumber != 0)
-  {
-    classified.message =
-      std::format("yt-dlp terminated by signal {} ({})", result.signalNumber, summary);
-    return classified;
   }
   classified.message = std::format("yt-dlp exited with code {} ({})", result.exitCode, summary);
   return classified;
@@ -337,7 +427,10 @@ enum class ResolverOperation
   {
     return std::unexpected(classifyExtractorError("Cancelled"));
   }
-  auto processLease = acquireResolverProcess(priority, cancelRequested);
+  // Flat playlist loads run no Deno or cache writes; leasing would stall the next track's resolve.
+  auto processLease = operation == ResolverOperation::Playlist
+                        ? std::optional<ResolverProcessLease>(std::in_place)
+                        : acquireResolverProcess(priority, cancelRequested);
   if (!processLease)
   {
     return std::unexpected(classifyExtractorError("Cancelled"));
@@ -845,10 +938,7 @@ struct ParsedPlaylist
 {
   ParsedPlaylist parsed;
   parsed.info.playlistTitle = "YouTube Playlist";
-  std::unordered_set<std::string> seen;
-  seen.reserve(MAX_PLAYLIST_ENTRIES * 2);
   size_t outputEntries = 0;
-  bool sawUniqueEntryBeyondLimit = false;
   size_t position = 0;
   while (position < output.size())
   {
@@ -877,19 +967,14 @@ struct ParsedPlaylist
                                     .or_else([&] { return jsonString(*entry, "playlist"); })
                                     .value_or(parsed.info.playlistTitle);
     }
-    if (auto url = entryVideoUrl(*entry); url && seen.insert(*url).second)
+    // Repeated entries stay: a playlist may list the same track twice on purpose.
+    if (
+      auto url = entryVideoUrl(*entry); url && parsed.info.videoUrls.size() < MAX_PLAYLIST_ENTRIES)
     {
-      if (parsed.info.videoUrls.size() < MAX_PLAYLIST_ENTRIES)
-      {
-        parsed.info.videoUrls.push_back(std::move(*url));
-      }
-      else
-      {
-        sawUniqueEntryBeyondLimit = true;
-      }
+      parsed.info.videoUrls.push_back(std::move(*url));
     }
   }
-  parsed.info.partial = sawUniqueEntryBeyondLimit || outputEntries >= PLAYLIST_SENTINEL_ENTRY;
+  parsed.info.partial = outputEntries >= PLAYLIST_SENTINEL_ENTRY;
   return parsed;
 }
 
@@ -1249,23 +1334,10 @@ std::expected<ExtractedInfo, ExtractorError> extractStreamInfo(
     return std::unexpected(classifyExtractorError("Cancelled"));
   }
 
-  std::optional<std::string> target = canonicalVideoUrl(videoUrl);
+  const std::optional<std::string> target = canonicalVideoUrl(videoUrl);
   if (!target)
   {
-    if (isLikelyUrl(videoUrl))
-    {
-      return std::unexpected(classifyExtractorError("Invalid YouTube video URL"));
-    }
-    auto candidates = searchCandidateUrls(videoUrl, cancelRequested, 1, priority);
-    if (!candidates)
-    {
-      return std::unexpected(candidates.error());
-    }
-    if (candidates->empty())
-    {
-      return std::unexpected(classifyExtractorError("Could not resolve query to a YouTube video"));
-    }
-    target = std::move(candidates->front());
+    return std::unexpected(classifyExtractorError("Invalid YouTube video URL"));
   }
 
   auto process = invokeYtDlp(

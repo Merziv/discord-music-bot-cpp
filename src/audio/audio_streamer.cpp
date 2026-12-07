@@ -306,7 +306,8 @@ void AudioStreamer::consumerLoop()
   StopGuard stopGuard{*this};
 
   constexpr auto PREBUFFER_TIMEOUT = std::chrono::seconds(15);
-  constexpr auto VOICE_READY_TIMEOUT = std::chrono::seconds(5);
+  // Matches the mid-track voice reconnect hold so a reconnect at a track boundary is survived.
+  constexpr auto VOICE_READY_TIMEOUT = std::chrono::seconds(15);
   constexpr auto STARTUP_POLL_INTERVAL = std::chrono::milliseconds(5);
   const auto startupStart = Clock::now();
 
@@ -372,7 +373,8 @@ void AudioStreamer::consumerLoop()
     {
       if (!stopRequested())
       {
-        logging::error("Voice client not ready after 5s, aborting playback");
+        logging::error(
+          "Voice client not ready after {}s, aborting playback", VOICE_READY_TIMEOUT.count());
         _voiceUnavailable.store(true, std::memory_order_release);
       }
       return;

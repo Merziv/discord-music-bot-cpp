@@ -29,28 +29,6 @@ std::optional<ConfigManager> g_globalConfig;
   return std::nullopt;
 }
 
-[[nodiscard]] std::optional<uint64_t> getUint64(const rapidjson::Value& obj, const char* key)
-{
-  if (obj.HasMember(key) && obj[key].IsUint64())
-  {
-    return obj[key].GetUint64();
-  }
-  if (obj.HasMember(key) && obj[key].IsInt64())
-  {
-    return static_cast<uint64_t>(obj[key].GetInt64());
-  }
-  return std::nullopt;
-}
-
-[[nodiscard]] std::optional<int> getInt(const rapidjson::Value& obj, const char* key)
-{
-  if (obj.HasMember(key) && obj[key].IsInt())
-  {
-    return obj[key].GetInt();
-  }
-  return std::nullopt;
-}
-
 [[nodiscard]] std::expected<int, std::string> getBoundedInt(
   const rapidjson::Value& obj,
   const char* key,
@@ -189,10 +167,21 @@ std::optional<ConfigManager> g_globalConfig;
   return value;
 }
 
+[[nodiscard]] std::expected<uint64_t, std::string>
+  toChannelId(const rapidjson::Value& val, const char* key)
+{
+  if (val.IsUint64() && val.GetUint64() != 0)
+  {
+    return val.GetUint64();
+  }
+  return std::unexpected(std::format("Field bot.{} must hold positive integer channel IDs", key));
+}
+
 // Accepts either:
 //   "key": [123, 456]                          — plain array of IDs
 //   "key": { "label1": 123, "label2": 456 }  — object with descriptive keys (values are IDs)
-[[nodiscard]] std::vector<uint64_t> getUint64Array(const rapidjson::Value& obj, const char* key)
+[[nodiscard]] std::expected<std::vector<uint64_t>, std::string>
+  getChannelIds(const rapidjson::Value& obj, const char* key)
 {
   std::vector<uint64_t> result;
   if (!obj.HasMember(key))
@@ -204,29 +193,30 @@ std::optional<ConfigManager> g_globalConfig;
   {
     for (const auto& elem : val.GetArray())
     {
-      if (elem.IsUint64())
+      auto id = toChannelId(elem, key);
+      if (!id)
       {
-        result.push_back(elem.GetUint64());
+        return std::unexpected(id.error());
       }
-      else if (elem.IsInt64())
-      {
-        result.push_back(static_cast<uint64_t>(elem.GetInt64()));
-      }
+      result.push_back(*id);
     }
   }
   else if (val.IsObject())
   {
-    for (auto it = val.MemberBegin(); it != val.MemberEnd(); ++it)
+    for (const auto& member : val.GetObject())
     {
-      if (it->value.IsUint64())
+      auto id = toChannelId(member.value, key);
+      if (!id)
       {
-        result.push_back(it->value.GetUint64());
+        return std::unexpected(id.error());
       }
-      else if (it->value.IsInt64())
-      {
-        result.push_back(static_cast<uint64_t>(it->value.GetInt64()));
-      }
+      result.push_back(*id);
     }
+  }
+  else
+  {
+    return std::unexpected(
+      std::format("Field bot.{} must be an array or object of channel IDs", key));
   }
   return result;
 }
@@ -234,37 +224,31 @@ std::optional<ConfigManager> g_globalConfig;
 // Accepts either:
 //   "key": 123                     — plain number
 //   "key": { "label": 123 }       — object with one descriptive key (value is the ID)
-[[nodiscard]] std::optional<uint64_t>
-  getAnnotatedUint64(const rapidjson::Value& obj, const char* key)
+// Returns 0 when the key is absent, null, 0 or an empty object.
+[[nodiscard]] std::expected<uint64_t, std::string>
+  getAnnotatedChannelId(const rapidjson::Value& obj, const char* key)
 {
   if (!obj.HasMember(key))
   {
-    return std::nullopt;
+    return 0;
   }
   const auto& val = obj[key];
-  if (val.IsUint64())
+  if (
+    val.IsNull() || (val.IsUint64() && val.GetUint64() == 0)
+    || (val.IsObject() && val.MemberCount() == 0))
   {
-    return val.GetUint64();
-  }
-  if (val.IsInt64())
-  {
-    return static_cast<uint64_t>(val.GetInt64());
+    return 0;
   }
   if (val.IsObject())
   {
-    for (auto it = val.MemberBegin(); it != val.MemberEnd(); ++it)
+    if (val.MemberCount() != 1)
     {
-      if (it->value.IsUint64())
-      {
-        return it->value.GetUint64();
-      }
-      if (it->value.IsInt64())
-      {
-        return static_cast<uint64_t>(it->value.GetInt64());
-      }
+      return std::unexpected(
+        std::format("Field bot.{} must be one channel ID or a one-entry labeled object", key));
     }
+    return toChannelId(val.MemberBegin()->value, key);
   }
-  return std::nullopt;
+  return toChannelId(val, key);
 }
 
 }  // namespace
@@ -303,7 +287,7 @@ std::expected<ConfigManager, std::string> ConfigManager::loadFromFile(std::strin
 
   if (const auto* botSection = getObject(doc, "bot"))
   {
-    if (auto val = getString(*botSection, "token"))
+    if (auto val = getString(*botSection, "token"); val && !val->empty())
     {
       cfg.bot.botToken = *val;
     }
@@ -339,24 +323,33 @@ std::expected<ConfigManager, std::string> ConfigManager::loadFromFile(std::strin
       cfg.bot.commandPrefix = "!";
     }
 
-    auto channelIds = getUint64Array(*botSection, "command_channel_ids");
-    if (!channelIds.empty())
+    auto channelIds = getChannelIds(*botSection, "command_channel_ids");
+    if (!channelIds)
     {
-      cfg.bot.commandChannelIds = std::move(channelIds);
+      return std::unexpected(channelIds.error());
     }
-    else if (auto val = getUint64(*botSection, "channel_id"))
+    if (channelIds->empty())
     {
-      cfg.bot.commandChannelIds = {*val};
+      auto legacyId = getAnnotatedChannelId(*botSection, "channel_id");
+      if (!legacyId)
+      {
+        return std::unexpected(legacyId.error());
+      }
+      if (*legacyId == 0)
+      {
+        return std::unexpected(
+          "Missing required field: bot.command_channel_ids (or bot.channel_id)");
+      }
+      channelIds->push_back(*legacyId);
     }
-    else
-    {
-      return std::unexpected("Missing required field: bot.command_channel_ids (or bot.channel_id)");
-    }
+    cfg.bot.commandChannelIds = std::move(*channelIds);
 
-    if (auto val = getAnnotatedUint64(*botSection, "response_channel_id"))
+    auto responseChannelId = getAnnotatedChannelId(*botSection, "response_channel_id");
+    if (!responseChannelId)
     {
-      cfg.bot.responseChannelId = *val;
+      return std::unexpected(responseChannelId.error());
     }
+    cfg.bot.responseChannelId = *responseChannelId;
 
     if (auto val = getString(*botSection, "reaction_image"))
     {
@@ -367,39 +360,42 @@ std::expected<ConfigManager, std::string> ConfigManager::loadFromFile(std::strin
       cfg.bot.botReactionImage = "";
     }
 
-    if (auto val = getInt(*botSection, "idle_timeout_minutes"))
+    auto idleTimeout = getBoundedInt(*botSection, "idle_timeout_minutes", "bot", 5, 1, 1440);
+    if (!idleTimeout)
     {
-      cfg.bot.idleTimeout = std::chrono::minutes(*val);
+      return std::unexpected(idleTimeout.error());
     }
-    else
-    {
-      cfg.bot.idleTimeout = std::chrono::minutes(5);
-    }
+    cfg.bot.idleTimeout = std::chrono::minutes(*idleTimeout);
 
-    if (auto val = getInt(*botSection, "gateway_reconnect_timeout_seconds"))
+    auto gatewayTimeout =
+      getBoundedInt(*botSection, "gateway_reconnect_timeout_seconds", "bot", 180, 30, 3600);
+    if (!gatewayTimeout)
     {
-      const int seconds = (*val > 0) ? *val : 1;
-      cfg.bot.gatewayReconnectTimeout = std::chrono::seconds(seconds);
+      return std::unexpected(gatewayTimeout.error());
     }
-    else
-    {
-      cfg.bot.gatewayReconnectTimeout = std::chrono::minutes(3);
-    }
+    cfg.bot.gatewayReconnectTimeout = std::chrono::seconds(*gatewayTimeout);
 
-    if (auto val = getInt(*botSection, "default_volume_percent"))
+    auto volume = getBoundedInt(*botSection, "default_volume_percent", "bot", 100, 0, 200);
+    if (!volume)
     {
-      cfg.bot.defaultVolumePercent = std::clamp(*val, 0, 200);
+      return std::unexpected(volume.error());
     }
+    cfg.bot.defaultVolumePercent = *volume;
 
-    if (auto val = getInt(*botSection, "playback_retry_attempts"))
+    auto retryAttempts = getBoundedInt(*botSection, "playback_retry_attempts", "bot", 2, 0, 5);
+    if (!retryAttempts)
     {
-      cfg.bot.playbackRetryAttempts = std::clamp(*val, 0, 5);
+      return std::unexpected(retryAttempts.error());
     }
+    cfg.bot.playbackRetryAttempts = *retryAttempts;
 
-    if (auto val = getInt(*botSection, "playback_retry_initial_delay_ms"))
+    auto retryDelay =
+      getBoundedInt(*botSection, "playback_retry_initial_delay_ms", "bot", 1000, 100, 10000);
+    if (!retryDelay)
     {
-      cfg.bot.playbackRetryInitialDelay = std::chrono::milliseconds(std::clamp(*val, 100, 10000));
+      return std::unexpected(retryDelay.error());
     }
+    cfg.bot.playbackRetryInitialDelay = std::chrono::milliseconds(*retryDelay);
 
     auto opusBitrate = getBoundedInt(*botSection, "opus_bitrate", "bot", 96000, 6000, 512000);
     if (!opusBitrate)
@@ -415,23 +411,28 @@ std::expected<ConfigManager, std::string> ConfigManager::loadFromFile(std::strin
     }
     cfg.bot.opusComplexity = *opusComplexity;
 
-    if (auto val = getString(*botSection, "log_level"))
+    if (botSection->HasMember("log_level"))
     {
-      if (*val == "debug")
+      const auto val = getString(*botSection, "log_level").value_or("");
+      if (val == "debug")
       {
         cfg.bot.logLevel = LogLevel::Debug;
       }
-      else if (*val == "info")
+      else if (val == "info")
       {
         cfg.bot.logLevel = LogLevel::Info;
       }
-      else if (*val == "warn")
+      else if (val == "warn")
       {
         cfg.bot.logLevel = LogLevel::Warn;
       }
-      else if (*val == "error")
+      else if (val == "error")
       {
         cfg.bot.logLevel = LogLevel::Error;
+      }
+      else
+      {
+        return std::unexpected("Field bot.log_level must be one of: debug, info, warn, error");
       }
     }
   }

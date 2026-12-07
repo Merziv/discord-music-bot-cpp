@@ -59,12 +59,13 @@ public:
   void connectVoiceIfNeeded(
     dpp::snowflake guildId, dpp::snowflake channelId, bool retryAttempt = false);
   void clearPendingConnection();
+  // Guild the bot is connected to or joining; 0 when idle.
+  [[nodiscard]] dpp::snowflake busyGuildId() const noexcept;
 
   void handleVoiceReady(const dpp::voice_ready_t& event);
   void handleVoiceStateUpdate(const dpp::voice_state_update_t& event);
   void recoverAfterGatewayReady();
 
-  void handleQueueItemEnqueued(const QueueItem& item);
   void handleResolutionFrontChange(const QueueFrontSnapshot& snapshot);
   void handleQueueItemsRemoved(const std::vector<std::uint64_t>& itemIds);
 
@@ -108,6 +109,8 @@ private:
     std::optional<voice_session::Identity> expectedIdentity = std::nullopt,
     std::shared_ptr<dpp::voiceconn>* retiredOut = nullptr);
   void reconnectQueuedFrontIfNeeded(bool retryAttempt);
+  void expirePendingConnection(std::uint64_t attempt);
+  void notifyJoinFailed();
   void cleanupStaleVoice(
     std::string_view reason,
     std::optional<voice_session::Identity> expectedIdentity = std::nullopt);
@@ -155,6 +158,7 @@ private:
 
   std::mutex _voiceSessionMutex;
   unsigned int _voiceConnectionRetryCount{0};
+  std::uint64_t _voiceConnectionAttempt{0};
 
   std::mutex _disconnectThreadsMutex;
   bool _disconnectThreadsAccepting{true};

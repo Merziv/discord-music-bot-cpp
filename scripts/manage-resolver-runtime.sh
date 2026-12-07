@@ -321,21 +321,6 @@ verify_generation() (
   link_has_target "${generation_dir}/deno" "${expected_deno_target}"
 )
 
-# Recognises a generation created before the fast path existed. Such a directory
-# holds nothing but the two expected symlinks, so it can be rebuilt losslessly.
-generation_is_legacy_pair() (
-  local generation_dir="$1"
-  local expected_yt_dlp_target="$2"
-  local expected_deno_target="$3"
-
-  [[ -d "${generation_dir}" && ! -L "${generation_dir}" ]] || return 1
-  shopt -s dotglob nullglob
-  local entries=("${generation_dir}"/*)
-  [[ ${#entries[@]} -eq 2 ]] || return 1
-  link_has_target "${generation_dir}/yt-dlp" "${expected_yt_dlp_target}" || return 1
-  link_has_target "${generation_dir}/deno" "${expected_deno_target}"
-)
-
 verify_pair_generation() {
   verify_generation \
     "$(pair_generation_dir)" \
@@ -363,8 +348,6 @@ verify_cache_directory() {
 verify_all() {
   require_command env
   require_command flock
-  require_command mktemp
-  require_command rm
   require_command sha256sum
   require_command readlink
   require_command timeout
@@ -410,8 +393,6 @@ verify_all() {
     || die "stable yt-dlp fast path link is missing or invalid: ${CURRENT_ROOT}/yt-dlp-fast"
   link_has_target "${CURRENT_ROOT}/deno" '../active-generation/deno' \
     || die "stable Deno runtime link is missing or invalid: ${CURRENT_ROOT}/deno"
-  verify_cache_directory \
-    || die "resolver cache directory cannot create, write, and remove files: ${CACHE_ROOT}"
 
   if ${lock_fd_opened}; then
     exec 9<&-
@@ -647,33 +628,6 @@ install_generation() {
     "${staging_dir}" "${yt_dlp_target}" "${deno_target}" "${fastpath_target}" \
     || die "staged resolver generation failed verification"
 
-  if generation_is_legacy_pair "${generation_dir}" "${yt_dlp_target}" "${deno_target}"; then
-    local bridge_name=".${generation_name}.migrating.$$"
-    local bridge_dir="${GENERATIONS_ROOT}/${bridge_name}"
-    local switched_to_bridge=false
-
-    if link_has_target "${ACTIVE_GENERATION_LINK}" "generations/${generation_name}"; then
-      populate_generation_dir \
-        "${bridge_dir}" "${yt_dlp_target}" "${deno_target}" "${fastpath_target}" \
-        || die "bridge resolver generation failed verification"
-      atomic_symlink "generations/${bridge_name}" "${ACTIVE_GENERATION_LINK}"
-      switched_to_bridge=true
-    fi
-
-    rm -f -- "${generation_dir}/yt-dlp" "${generation_dir}/deno"
-    rmdir -- "${generation_dir}" \
-      || die "failed to retire the pre-fast-path resolver generation: ${generation_dir}"
-    printf 'rebuilding resolver generation %s with the yt-dlp fast path\n' "${generation_name}"
-
-    mv -- "${staging_dir}" "${generation_dir}"
-    if ${switched_to_bridge}; then
-      atomic_symlink "generations/${generation_name}" "${ACTIVE_GENERATION_LINK}"
-      rm -f -- "${bridge_dir}/yt-dlp" "${bridge_dir}/deno" "${bridge_dir}/yt-dlp-fast"
-      rmdir -- "${bridge_dir}" || true
-    fi
-    return
-  fi
-
   [[ ! -e "${generation_dir}" && ! -L "${generation_dir}" ]] \
     || die "existing resolver generation is invalid; refusing to overwrite: ${generation_dir}"
 
@@ -688,85 +642,12 @@ install_pair_generation() {
     "../../releases/yt-dlp/${YT_DLP_VERSION}-${YT_DLP_ASSET}/yt-dlp-fast"
 }
 
-resolved_release_target() {
-  local link_path="$1"
-  local release_kind="$2"
-  local executable_name="$3"
-  local resolved
-  resolved="$(readlink -f -- "${link_path}")" || return 1
-  [[ -f "${resolved}" && -x "${resolved}" && ! -L "${resolved}" ]] || return 1
-  case "${resolved}" in
-    "${RELEASES_ROOT}/${release_kind}/"*"/${executable_name}") ;;
-    *) return 1 ;;
-  esac
-  printf '../../releases/%s' "${resolved#"${RELEASES_ROOT}/"}"
-}
-
-migrate_current_wrappers() {
-  local yt_dlp_link="${CURRENT_ROOT}/yt-dlp"
-  local deno_link="${CURRENT_ROOT}/deno"
-  local yt_dlp_present=false
-  local deno_present=false
-  [[ -e "${yt_dlp_link}" || -L "${yt_dlp_link}" ]] && yt_dlp_present=true
-  [[ -e "${deno_link}" || -L "${deno_link}" ]] && deno_present=true
-
-  if ! ${yt_dlp_present} && ! ${deno_present}; then
-    atomic_symlink '../active-generation/yt-dlp' "${yt_dlp_link}"
-    atomic_symlink '../active-generation/deno' "${deno_link}"
-    return
-  fi
-
-  if ${yt_dlp_present} && ! ${deno_present}; then
-    link_has_target "${yt_dlp_link}" '../active-generation/yt-dlp' \
-      || die 'cannot migrate a partial legacy current runtime layout'
-    atomic_symlink '../active-generation/deno' "${deno_link}"
-    return
-  fi
-  if ! ${yt_dlp_present} && ${deno_present}; then
-    link_has_target "${deno_link}" '../active-generation/deno' \
-      || die 'cannot migrate a partial legacy current runtime layout'
-    atomic_symlink '../active-generation/yt-dlp' "${yt_dlp_link}"
-    return
-  fi
-
-  if link_has_target "${yt_dlp_link}" '../active-generation/yt-dlp' \
-    && link_has_target "${deno_link}" '../active-generation/deno'; then
-    return
-  fi
-  [[ -L "${yt_dlp_link}" && -L "${deno_link}" ]] \
-    || die 'current runtime entries must be symlinks'
-
-  local yt_dlp_target deno_target fingerprint_line fingerprint generation_name
-  yt_dlp_target="$(resolved_release_target "${yt_dlp_link}" yt-dlp yt-dlp)" \
-    || die "legacy yt-dlp link does not resolve inside ${RELEASES_ROOT}/yt-dlp"
-  deno_target="$(resolved_release_target "${deno_link}" deno deno)" \
-    || die "legacy Deno link does not resolve inside ${RELEASES_ROOT}/deno"
-  fingerprint_line="$(printf '%s\0%s\0' "${yt_dlp_target}" "${deno_target}" | sha256sum)" \
-    || die 'failed to identify the legacy resolver pair'
-  fingerprint="${fingerprint_line%% *}"
-  generation_name="legacy-${fingerprint}"
-
-  local legacy_release_dir="${RELEASES_ROOT}/${yt_dlp_target#../../releases/}"
-  install_yt_dlp_fastpath "${legacy_release_dir%/yt-dlp}"
-
-  install_generation "${generation_name}" "${yt_dlp_target}" "${deno_target}" \
-    "${yt_dlp_target}-fast"
-  atomic_symlink "generations/${generation_name}" "${ACTIVE_GENERATION_LINK}"
-  atomic_symlink '../active-generation/yt-dlp' "${yt_dlp_link}"
-  atomic_symlink '../active-generation/deno' "${deno_link}"
-  printf 'migrated legacy resolver links to generation %s\n' "${generation_name}"
-}
-
-# The fast path link was introduced after the original two-entry layout, so it is
-# reconciled separately instead of complicating every migration branch above.
-ensure_fastpath_wrapper() {
-  local fastpath_link="${CURRENT_ROOT}/yt-dlp-fast"
-  if link_has_target "${fastpath_link}" '../active-generation/yt-dlp-fast'; then
-    return
-  fi
-  [[ ! -e "${fastpath_link}" || -L "${fastpath_link}" ]] \
-    || die "current runtime fast path is occupied by a non-symlink: ${fastpath_link}"
-  atomic_symlink '../active-generation/yt-dlp-fast' "${fastpath_link}"
+link_current_runtimes() {
+  local name
+  for name in yt-dlp yt-dlp-fast deno; do
+    link_has_target "${CURRENT_ROOT}/${name}" "../active-generation/${name}" \
+      || atomic_symlink "../active-generation/${name}" "${CURRENT_ROOT}/${name}"
+  done
 }
 
 activate_pair_generation() {
@@ -816,7 +697,6 @@ install_all() {
   require_command mv
   require_command readlink
   require_command rm
-  require_command rmdir
   require_command sha256sum
   require_command sort
   require_command timeout
@@ -846,8 +726,7 @@ install_all() {
   install_yt_dlp_fastpath "$(yt_dlp_release_dir)"
   install_deno
   install_pair_generation
-  migrate_current_wrappers
-  ensure_fastpath_wrapper
+  link_current_runtimes
   activate_pair_generation
 }
 

@@ -30,6 +30,8 @@ namespace {
 constexpr std::string_view DECODER_STOP_SENTINEL = "__decoder_stopped__";
 constexpr size_t MAX_HTTP_HEADERS_SIZE = 64 * 1024;
 constexpr int64_t MAX_RESAMPLED_FRAME_SAMPLES = static_cast<int64_t>(audio::SAMPLE_RATE) * 10;
+// A single corrupt packet is skipped; a long run of them means the stream itself is broken.
+constexpr int MAX_CONSECUTIVE_INVALID_PACKETS = 50;
 
 // FFmpeg defaults (5 MB / 5 s) spend seconds downloading before the first packet is decoded.
 constexpr const char* FAST_PROBE_SIZE = "131072";
@@ -114,10 +116,6 @@ struct ValidatedHttpOptions
   {
     return std::unexpected("Decoder input URL is empty");
   }
-  if (stream.url.find('\0') != std::string::npos)
-  {
-    return std::unexpected("Decoder input URL contains an embedded NUL byte");
-  }
   if (hasForbiddenControlCharacter(stream.url))
   {
     return std::unexpected("Decoder input URL contains a forbidden control character");
@@ -143,12 +141,6 @@ struct ValidatedHttpOptions
     }
 
     constexpr size_t HEADER_DELIMITER_SIZE = 4;  // ": " and CRLF.
-    if (
-      header.name.size() > MAX_HTTP_HEADERS_SIZE || header.value.size() > MAX_HTTP_HEADERS_SIZE
-      || header.name.size() + header.value.size() > MAX_HTTP_HEADERS_SIZE - HEADER_DELIMITER_SIZE)
-    {
-      return std::unexpected("Media request HTTP headers exceed the 64 KiB limit");
-    }
     const size_t encodedSize = header.name.size() + header.value.size() + HEADER_DELIMITER_SIZE;
     if (encodedSize > MAX_HTTP_HEADERS_SIZE - totalSize)
     {
@@ -377,13 +369,6 @@ struct ResamplerInputFormat
   const AVChannelLayout& inLayout)
 {
   const auto sampleFmt = static_cast<AVSampleFormat>(frame.format);
-  if (
-    swr && current.sampleFmt == sampleFmt && current.sampleRate == frame.sample_rate
-    && av_channel_layout_compare(&current.channelLayout, &inLayout) == 0)
-  {
-    return {};
-  }
-
   ChannelLayoutHandle outChannelLayout;
   av_channel_layout_default(&outChannelLayout.value, audio::CHANNELS);
 
@@ -565,10 +550,6 @@ std::expected<void, std::string> FFmpegAudioDecoder::decode(
     int openRc = avformat_open_input(&formatRaw, stream.url.c_str(), nullptr, &openOptions.value);
     if (openRc < 0)
     {
-      if (formatRaw != nullptr)
-      {
-        avformat_free_context(formatRaw);
-      }
       return std::unexpected(OpenError{
         .message = makeFfmpegError("avformat_open_input", openRc).error(),
         .allowProbeFallback = false,
@@ -671,6 +652,21 @@ std::expected<void, std::string> FFmpegAudioDecoder::decode(
   }
 
   std::vector<int16_t> pcmBuffer;
+  int consecutiveInvalidPackets = 0;
+  bool warnedInvalidPacket = false;
+  auto skipInvalidPacket = [&](int errorCode) {
+    if (
+      errorCode != AVERROR_INVALIDDATA
+      || ++consecutiveInvalidPackets >= MAX_CONSECUTIVE_INVALID_PACKETS)
+    {
+      return false;
+    }
+    if (!std::exchange(warnedInvalidPacket, true))
+    {
+      audio::logging::warn("Decoder stage: skipping undecodable packets");
+    }
+    return true;
+  };
 
   auto convertAndEmit = [&](
                           const uint8_t** inputPlanes,
@@ -730,10 +726,15 @@ std::expected<void, std::string> FFmpegAudioDecoder::decode(
       {
         return {};
       }
+      if (skipInvalidPacket(rc))
+      {
+        continue;
+      }
       if (rc < 0)
       {
         return makeFfmpegError("avcodec_receive_frame", rc);
       }
+      consecutiveInvalidPackets = 0;
 
       const auto sampleFmt = static_cast<AVSampleFormat>(frame->format);
       if (
@@ -870,7 +871,7 @@ std::expected<void, std::string> FFmpegAudioDecoder::decode(
 
     av_packet_unref(packet.get());
 
-    if (rc < 0)
+    if (rc < 0 && !skipInvalidPacket(rc))
     {
       return makeFfmpegError("avcodec_send_packet", rc);
     }

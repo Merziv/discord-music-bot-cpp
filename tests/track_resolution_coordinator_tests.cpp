@@ -269,6 +269,72 @@ void testFailedPrefetchRetriesOnceInForeground()
   REQUIRE(priorities[1] == TrackResolutionPriority::Foreground);
 }
 
+void testPermanentPrefetchFailureIsNotResolvedAgain()
+{
+  FakeClock clock;
+  std::atomic<int> calls{};
+  std::atomic<bool> releaseJoined{false};
+  const auto finished = request(7);
+  const auto barrier = request(8);
+  const auto joined = request(9);
+  TrackResolutionCoordinator coordinator(
+    [&](
+      const TrackResolutionRequest& value,
+      TrackResolutionPriority,
+      const ExtractorCancelPredicate&) {
+      calls.fetch_add(1, std::memory_order_acq_rel);
+      if (value.itemId == barrier.itemId)
+      {
+        return TrackResolutionCoordinator::ResolveResult(prepared(value, clock));
+      }
+      if (value.itemId == joined.itemId)
+      {
+        while (!releaseJoined.load(std::memory_order_acquire))
+        {
+          std::this_thread::sleep_for(1ms);
+        }
+        return TrackResolutionCoordinator::ResolveResult(
+          std::unexpected(failure(ExtractorErrorCategory::RateLimited)));
+      }
+      return TrackResolutionCoordinator::ResolveResult(
+        std::unexpected(failure(ExtractorErrorCategory::Unavailable)));
+    },
+    [&] { return clock.steadyNow(); },
+    [&] { return clock.systemNow(); });
+
+  coordinator.updateFront(finished);
+  waitUntil([&] { return calls.load(std::memory_order_acquire) == 1; });
+  {
+    // The pin stops the barrier from preempting the prefetch, and the single worker runs the
+    // barrier only after storing the prefetch result, so that result is stored once it returns.
+    auto pin = coordinator.claim(finished);
+    REQUIRE(coordinator.acquire(barrier).has_value());
+  }
+  auto stored = coordinator.acquire(finished);
+  REQUIRE(!stored.has_value());
+  REQUIRE(stored.error().category == ExtractorErrorCategory::Unavailable);
+  REQUIRE(calls.load(std::memory_order_acquire) == 2);
+
+  // Joining a still-running prefetch must not retry a rate limit either; the caller reacts to it.
+  coordinator.updateFront(joined);
+  waitUntil([&] { return calls.load(std::memory_order_acquire) == 3; });
+  std::atomic<int> cancellationChecks{};
+  std::optional<TrackResolutionCoordinator::ResolveResult> joinedResult;
+  std::jthread acquiring([&] {
+    joinedResult.emplace(coordinator.acquire(joined, [&] {
+      cancellationChecks.fetch_add(1, std::memory_order_acq_rel);
+      return false;
+    }));
+  });
+  waitUntil([&] { return cancellationChecks.load(std::memory_order_acquire) >= 2; });
+  releaseJoined.store(true, std::memory_order_release);
+  acquiring.join();
+
+  REQUIRE(joinedResult.has_value() && !joinedResult->has_value());
+  REQUIRE(joinedResult->error().category == ExtractorErrorCategory::RateLimited);
+  REQUIRE(calls.load(std::memory_order_acquire) == 3);
+}
+
 void testUndatedStalePrefetchRefreshes()
 {
   FakeClock clock;
@@ -1721,6 +1787,58 @@ void testShutdownCancelsWorkAndIsIdempotent()
   REQUIRE(result.error().category == ExtractorErrorCategory::Cancelled);
 }
 
+void testInvalidatingOtherItemWhileClaimDropsDoesNotDeadlock()
+{
+  FakeClock clock;
+  std::atomic<bool> entered{false};
+  const auto held = request(301);
+  TrackResolutionCoordinator coordinator(
+    [&](
+      const TrackResolutionRequest&,
+      TrackResolutionPriority,
+      const ExtractorCancelPredicate& cancelRequested) {
+      entered.store(true, std::memory_order_release);
+      while (!cancelRequested())
+      {
+        std::this_thread::sleep_for(1ms);
+      }
+      return TrackResolutionCoordinator::ResolveResult(
+        std::unexpected(failure(ExtractorErrorCategory::Cancelled)));
+    },
+    [&] { return clock.steadyNow(); },
+    [&] { return clock.systemNow(); });
+
+  coordinator.updateFront(held);
+  waitUntil([&] { return entered.load(std::memory_order_acquire); });
+
+  // One thread keeps claiming and dropping the front item (last owner each time) while
+  // another invalidates an unrelated item, as !stop/!clear/!remove do on the queue.
+  std::atomic<bool> stop{false};
+  std::atomic<int> finished{0};
+  std::thread dropper([&] {
+    while (!stop.load(std::memory_order_acquire))
+    {
+      auto claim = coordinator.claim(held);
+      REQUIRE(static_cast<bool>(claim));
+    }
+    finished.fetch_add(1, std::memory_order_acq_rel);
+  });
+  std::thread invalidator([&] {
+    while (!stop.load(std::memory_order_acquire))
+    {
+      coordinator.invalidate(999);
+    }
+    finished.fetch_add(1, std::memory_order_acq_rel);
+  });
+
+  std::this_thread::sleep_for(1500ms);
+  stop.store(true, std::memory_order_release);
+  // A self-deadlocked thread never finishes; abort instead of hanging the test run.
+  waitUntil([&] { return finished.load(std::memory_order_acquire) == 2; }, 5s);
+  dropper.join();
+  invalidator.join();
+}
+
 }  // namespace
 
 int main()
@@ -1729,6 +1847,7 @@ int main()
   testInitialAcquireRunsForeground();
   testPendingPrefetchPromotesToForeground();
   testFailedPrefetchRetriesOnceInForeground();
+  testPermanentPrefetchFailureIsNotResolvedAgain();
   testUndatedStalePrefetchRefreshes();
   testUndatedFreshnessBoundary();
   testExpiringAndLivePrefetchesRefresh();
@@ -1761,6 +1880,7 @@ int main()
   testRepeatReuseSurvivesFrontReprioritization();
   testStageRepeatReuseRejectsOutOfRangeCandidateIndex();
   testShutdownCancelsWorkAndIsIdempotent();
+  testInvalidatingOtherItemWhileClaimDropsDoesNotDeadlock();
 
   std::cout << "All track resolution coordinator tests passed\n";
   return 0;

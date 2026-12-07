@@ -8,6 +8,7 @@ extern "C" {
 #include <libavutil/samplefmt.h>
 }
 
+#include <algorithm>
 #include <arpa/inet.h>
 #include <atomic>
 #include <cerrno>
@@ -1254,6 +1255,70 @@ void testReconfiguresResamplerOnMidStreamFormatChange()
   REQUIRE(stereoMaxDiff > 3000);
 }
 
+void testSkipsCorruptPacketsUntilTooManyInARow()
+{
+  constexpr size_t ADTS_HEADER_SIZE = 7;
+  const auto adts = makeAdtsAacSegment(48000, 2, 100, 440.0F, 660.0F);
+  std::vector<size_t> frameOffsets;
+  for (size_t offset = 0; offset + ADTS_HEADER_SIZE <= adts.size();)
+  {
+    frameOffsets.push_back(offset);
+    const size_t frameLength = (static_cast<size_t>(adts[offset + 3] & 0x03U) << 11U)
+                               | (static_cast<size_t>(adts[offset + 4]) << 3U)
+                               | (static_cast<size_t>(adts[offset + 5]) >> 5U);
+    REQUIRE(frameLength > ADTS_HEADER_SIZE);
+    offset += frameLength;
+  }
+  frameOffsets.push_back(adts.size());
+  REQUIRE(frameOffsets.size() > 90);
+
+  auto decodeWithCorruptFrames = [&](size_t firstFrame, size_t frameCount, size_t& decodedFrames) {
+    auto corrupted = adts;
+    for (size_t index = firstFrame; index < firstFrame + frameCount; ++index)
+    {
+      // 0x60 starts an LFE element, which a stereo layout never allocates: invalid data.
+      std::fill(
+        corrupted.begin() + static_cast<std::ptrdiff_t>(frameOffsets[index] + ADTS_HEADER_SIZE),
+        corrupted.begin() + static_cast<std::ptrdiff_t>(frameOffsets[index + 1]),
+        std::uint8_t{0x60});
+    }
+    LoopbackHttpServer server(
+      [&](int clientFd, std::string_view, std::uint16_t, const std::atomic<bool>&) {
+        sendHttpResponse(clientFd, "HTTP/1.1 200 OK", "audio/aac", corrupted);
+      });
+
+    decodedFrames = 0;
+    FFmpegAudioDecoder decoder;
+    auto decoded = decoder.decode(
+      MediaStreamInput{
+        .url = server.urlFor("/corrupt.aac"),
+        .httpHeaders = {},
+        .formatId = "aac-corrupt",
+        .protocol = "http",
+      },
+      std::stop_token{},
+      [&](std::span<const std::int16_t> samples) {
+        decodedFrames += samples.size() / 2;
+        return true;
+      });
+    server.stop();
+    return decoded;
+  };
+
+  size_t decodedFrames = 0;
+  const auto oneCorrupt = decodeWithCorruptFrames(50, 1, decodedFrames);
+  if (!oneCorrupt)
+  {
+    std::cerr << "Decode with one corrupt packet failed: " << oneCorrupt.error() << '\n';
+  }
+  REQUIRE(oneCorrupt.has_value());
+  REQUIRE(decodedFrames >= 95 * 1024);
+
+  const auto manyCorrupt = decodeWithCorruptFrames(20, 60, decodedFrames);
+  REQUIRE(!manyCorrupt);
+  REQUIRE(manyCorrupt.error().find("Invalid data") != std::string::npos);
+}
+
 }  // namespace
 
 int main()
@@ -1267,5 +1332,6 @@ int main()
   testAllowsHttpHlsPlaylistUnderProtocolWhitelist();
   testStopsPromptlyOnStopTokenAndEarlyCallback();
   testReconfiguresResamplerOnMidStreamFormatChange();
+  testSkipsCorruptPacketsUntilTooManyInARow();
   return 0;
 }
